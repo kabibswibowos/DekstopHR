@@ -962,7 +962,7 @@ class SettingsDialog(QDialog):
         )
         ret_layout.setSpacing(8)
         ret_info = QLabel(
-            f"Foto absen & percobaan gagal dari bulan SEBELUMNYA dihapus pada/setelah tanggal {config.PHOTO_PURGE_DAY} "
+            f"Foto absensi dari bulan SEBELUMNYA dihapus pada/setelah tanggal {config.PHOTO_PURGE_DAY} "
             "(otomatis saat aplikasi ini dibuka, sekali per bulan).",
         )
         ret_info.setWordWrap(True)

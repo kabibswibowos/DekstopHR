@@ -244,10 +244,6 @@ class Backend:
             "status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP
         })
 
-    def attempts(self, limit=100):
-        q = self.db.collection("attempts").order_by("ts", direction=self._fs.Query.DESCENDING).limit(limit)
-        return [(d.id, d.to_dict()) for d in q.stream()]
-
     # --- retensi foto ---
     def last_purge(self):
         return (self.db.collection("config").document("cleanup").get().to_dict() or {}).get("lastRun", "")

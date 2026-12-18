@@ -35,7 +35,7 @@ class Supa:
             r.raise_for_status()
         return len(paths)
 
-    def cleanup(self, today, roots=("attendance", "attempts")):
+    def cleanup(self, today, roots=("attendance",)):
         """Hapus foto absen bulan-bulan sebelumnya. Folder master/ TIDAK disentuh."""
         from logic import prev_months_to_clean
         deleted = 0

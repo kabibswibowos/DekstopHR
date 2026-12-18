@@ -1,0 +1,4 @@
+{
+  "service_account": "serviceAccount.json",
+  "supabase_secret_key": "ISI_SUPABASE_SECRET_KEY_DI_KOMPUTER_HR"
+}
