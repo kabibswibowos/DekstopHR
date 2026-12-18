@@ -518,6 +518,7 @@ class EmployeeDetailDialog(QDialog):
             ("Jadwal interview", "_interviewAt"),
             ("Catatan / lokasi interview", "interviewNote"),
             ("Status karyawan", "status"),
+            ("ID Karyawan", "employeeId"),
             ("Jam kerja", "workRange"),
             ("ID perangkat", "deviceId"),
         ]
@@ -561,11 +562,25 @@ class EmployeeDetailDialog(QDialog):
             btn_row.addWidget(_make_btn("Kirim via WhatsApp", self._send_whatsapp, role="navy"))
         elif status == "face_ready":
             btn_row.addWidget(_make_btn("Tetapkan pekerjaan & aktifkan", self._activate_applicant, role="navy"))
+        if status == "active":
+            if not emp.get("employeeId"):
+                btn_row.addWidget(_make_btn("Buat ID Karyawan", self._create_employee_id, role="navy"))
         btn_row.addWidget(_make_btn("Lihat Foto KTP", self._open_ktp))
         btn_row.addWidget(_make_btn("Lihat Foto Wajah", self._open_face, role="navy"))
         btn_row.addStretch()
         btn_row.addWidget(_make_btn("Tutup", self.accept, role="navy"))
         root.addLayout(btn_row)
+
+    def _create_employee_id(self) -> None:
+        try:
+            employee_id = self.be.create_employee_id(self.uid)
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal membuat ID", str(exc))
+            return
+        self.emp["employeeId"] = employee_id
+        QMessageBox.information(self, "ID Karyawan", f"ID karyawan berhasil dibuat:\n\n{employee_id}\n\nID ini tidak dapat digunakan ulang oleh karyawan lain.")
+        self._notify_changed()
+        self.accept()
 
     def _show_remote_photo(self, path: str | None, title: str) -> None:
         if not path:

@@ -89,6 +89,42 @@ class Backend:
             raise ValueError("Data pendaftar tidak ditemukan atau sudah berubah.")
         return ref, (snap.to_dict() or {})
 
+    def create_employee_id(self, uid):
+        """Reserve a never-reused BR + first two job-title letters + six digits ID atomically."""
+        import secrets
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("employeeId"):
+            return data["employeeId"]
+        if data.get("status") != "active":
+            raise ValueError("ID hanya dapat dibuat untuk karyawan aktif.")
+        letters = "".join(ch for ch in str(data.get("position") or "").upper() if ch.isalpha())[:2]
+        if len(letters) != 2:
+            raise ValueError("Jabatan harus memiliki minimal dua huruf untuk membuat ID.")
+        transaction = self.db.transaction()
+        @self._fs.transactional
+        def reserve(tx):
+            snap = ref.get(transaction=tx)
+            if not snap.exists:
+                raise ValueError("Data karyawan tidak ditemukan.")
+            current = snap.to_dict() or {}
+            if current.get("employeeId"):
+                return current["employeeId"]
+            if current.get("status") != "active":
+                raise ValueError("ID hanya dapat dibuat untuk karyawan aktif.")
+            current_letters = "".join(ch for ch in str(current.get("position") or "").upper() if ch.isalpha())[:2]
+            if len(current_letters) != 2:
+                raise ValueError("Jabatan harus memiliki minimal dua huruf.")
+            for _ in range(100):
+                candidate = f"BR{current_letters}-{secrets.randbelow(1_000_000):06d}"
+                registry = self.db.collection("employee_ids").document(candidate)
+                if not registry.get(transaction=tx).exists:
+                    tx.create(registry, {"uid": uid, "employeeId": candidate,
+                                         "createdAt": self._fs.SERVER_TIMESTAMP})
+                    tx.update(ref, {"employeeId": candidate, "employeeIdCreatedAt": self._fs.SERVER_TIMESTAMP})
+                    return candidate
+            raise RuntimeError("Tidak berhasil mendapatkan nomor ID unik. Coba kembali.")
+        return reserve(transaction)
+
     def update_employee(self, uid, **fields):
         """Update legacy employee fields; cannot skip a recruitment transition."""
         ref, data = self._employee_ref_and_data(uid)

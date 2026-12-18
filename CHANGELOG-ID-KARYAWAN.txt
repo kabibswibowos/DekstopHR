@@ -1,0 +1,7 @@
+HR Desktop - Fitur ID Karyawan
+
+- Detail karyawan aktif kini menampilkan ID Karyawan.
+- HR dapat menerbitkan ID melalui tombol Buat ID Karyawan.
+- Format: BR + dua huruf pertama jabatan + '-' + enam digit acak.
+- Pembuatan menggunakan transaksi Firestore Admin SDK dan registry employee_ids yang sama dengan HR Android.
+- ID yang sudah diterbitkan bersifat permanen dan tidak dialihkan ke karyawan lain.
