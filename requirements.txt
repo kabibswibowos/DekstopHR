@@ -1,0 +1,7 @@
+PySide6
+firebase-admin
+requests
+openpyxl
+tzdata
+pyinstaller
+pytest

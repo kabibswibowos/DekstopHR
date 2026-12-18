@@ -1,0 +1,265 @@
+"""Lapisan data HRD: Firestore (Admin SDK) + Supabase Storage.
+
+Rahasia dibaca dari hr_local.json (di samping aplikasi), TIDAK tertanam di
+source maupun .exe.
+"""
+import datetime as dt
+import json
+import os
+import sys
+
+import config
+from logic import DEFAULT_OFFICE, FACE_ENROLLMENT_HOURS, REJECTION_RETENTION_DAYS
+from supa import Supa
+
+
+def base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+class SetupError(Exception):
+    pass
+
+
+def load_local():
+    p = os.path.join(base_dir(), "hr_local.json")
+    if not os.path.exists(p):
+        raise SetupError(f"hr_local.json tidak ditemukan di:\n{base_dir()}\n\nSalin hr_local.example.json menjadi hr_local.json lalu isi.")
+    with open(p, encoding="utf-8") as f:
+        cfg = json.load(f)
+    sa = cfg.get("service_account", "serviceAccount.json")
+    if not os.path.isabs(sa):
+        sa = os.path.join(base_dir(), sa)
+    if not os.path.exists(sa):
+        raise SetupError(f"File service account tidak ditemukan:\n{sa}")
+    key = cfg.get("supabase_secret_key", "")
+    if not key or key.startswith("ISI_"):
+        raise SetupError("supabase_secret_key di hr_local.json belum diisi.")
+    cfg["service_account"] = sa
+    return cfg
+
+
+def _as_utc_datetime(value):
+    """Convert Firestore Timestamp/datetime to an aware UTC datetime."""
+    if hasattr(value, "to_datetime"):
+        value = value.to_datetime()
+    if not isinstance(value, dt.datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=dt.timezone.utc)
+    return value.astimezone(dt.timezone.utc)
+
+
+class Backend:
+    def __init__(self):
+        import firebase_admin
+        from firebase_admin import credentials, firestore
+        self._fs = firestore
+        cfg = load_local()
+        firebase_admin.initialize_app(credentials.Certificate(cfg["service_account"]),
+                                      {"projectId": config.FIREBASE_PROJECT_ID})
+        self.db = firestore.client()
+        self.supa = Supa(config.SUPABASE_URL, cfg["supabase_secret_key"], config.SUPABASE_BUCKET)
+
+    # --- konfigurasi kantor ---
+    def office(self):
+        ref = self.db.collection("config").document("office")
+        d = ref.get()
+        off = dict(DEFAULT_OFFICE, lat=config.WORK_SITE_LATITUDE, lng=config.WORK_SITE_LONGITUDE,
+                   radiusM=float(config.WORK_SITE_RADIUS_METERS), hrContact=config.HR_CONTACT_EMAIL)
+        if d.exists:
+            off.update(d.to_dict())
+        else:
+            ref.set(off)
+        return off
+
+    def save_office(self, data):
+        self.db.collection("config").document("office").set(data)
+
+    # --- karyawan dan alur rekrutmen ---
+    def employees(self):
+        return {d.id: d.to_dict() for d in self.db.collection("employees").stream()}
+
+    def _employee_ref_and_data(self, uid):
+        ref = self.db.collection("employees").document(uid)
+        snap = ref.get()
+        if not snap.exists:
+            raise ValueError("Data pendaftar tidak ditemukan atau sudah berubah.")
+        return ref, (snap.to_dict() or {})
+
+    def update_employee(self, uid, **fields):
+        """Update legacy employee fields; cannot skip a recruitment transition."""
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("status") in ("pending", "invited", "face_ready") and fields.get("status", data.get("status")) != data.get("status"):
+            raise ValueError("Status pendaftar hanya boleh diubah melalui tindakan alur rekrutmen.")
+        ref.update(fields)
+
+    def delete_employee(self, uid):
+        self.db.collection("employees").document(uid).delete()
+
+    def schedule_interview(self, uid, interview_at, interview_note):
+        """Accept a pending applicant by scheduling an interview; date is a Timestamp."""
+        from logic import validate_interview_schedule
+        scheduled_at = validate_interview_schedule(interview_at, interview_note)
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("status") != "pending":
+            raise ValueError("Pendaftar hanya dapat diterima jika statusnya pending.")
+        ref.update({"status": "invited", "interviewAt": scheduled_at,
+                    "interviewNote": str(interview_note).strip()})
+        return scheduled_at
+
+    def reject_applicant(self, uid, now=None):
+        """Delete application photos and atomically tombstone + delete the pending employee."""
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("status") != "pending":
+            raise ValueError("Pendaftar hanya dapat ditolak jika statusnya pending; undangan tidak dapat ditolak di sini.")
+        instant = _as_utc_datetime(now or dt.datetime.now(dt.timezone.utc))
+        if instant is None:
+            raise ValueError("Waktu penolakan tidak valid.")
+
+        paths = []
+        for key in ("ktpPhoto", "masterPhoto"):
+            path = data.get(key)
+            if isinstance(path, str) and path.strip() and path.strip() not in paths:
+                paths.append(path.strip())
+        # Older clients use this canonical path even when the property is absent.
+        canonical_master = f"master/{uid}.jpg"
+        if canonical_master not in paths:
+            paths.append(canonical_master)
+        try:
+            if paths:
+                self.delete_photos(paths)
+        except Exception as exc:
+            raise RuntimeError(f"Gagal menghapus foto pendaftaran dari Supabase; data pendaftar belum ditolak: {exc}") from exc
+
+        tombstone_ref = self.db.collection("registration_rejections").document(uid)
+        tombstone = {
+            "status": "rejected",
+            "rejectedAt": instant,
+            "expiresAt": instant + dt.timedelta(days=REJECTION_RETENTION_DAYS),
+        }
+        try:
+            batch = self.db.batch()
+            batch.set(tombstone_ref, tombstone)
+            batch.delete(ref)
+            batch.commit()
+        except Exception as exc:
+            raise RuntimeError(f"Foto sudah dihapus, tetapi gagal menyimpan penolakan dan menghapus data pendaftar di Firestore: {exc}") from exc
+        return tombstone
+
+    def open_face_enrollment(self, uid, now=None):
+        """Open a two-hour face-registration window for an invited applicant without a face."""
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("status") != "invited":
+            raise ValueError("Pendaftaran wajah hanya dapat dibuka untuk pendaftar berstatus invited.")
+        if any(data.get(k) for k in ("faceEmbedding", "masterPhoto", "faceRegisteredAt")):
+            raise ValueError("Pendaftar sudah memiliki data wajah.")
+        instant = _as_utc_datetime(now or dt.datetime.now(dt.timezone.utc))
+        if instant is None:
+            raise ValueError("Waktu pembukaan pendaftaran wajah tidak valid.")
+        until = instant + dt.timedelta(hours=FACE_ENROLLMENT_HOURS)
+        ref.update({"faceEnrollmentUntil": until})
+        return until
+
+    def activate_applicant(self, uid, position, work_area, work_start, work_end):
+        """Activate only a face_ready applicant, with all required work assignment fields."""
+        from logic import validate_work_assignment
+        fields = validate_work_assignment(position, work_area, work_start, work_end)
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("status") != "face_ready":
+            raise ValueError("Aktivasi hanya dapat dilakukan setelah pendaftaran wajah selesai (status face_ready).")
+        patch = {"status": "active", **fields}
+        delete_field = getattr(self._fs, "DELETE_FIELD", None)
+        if delete_field is not None:
+            patch["faceEnrollmentUntil"] = delete_field
+        else:
+            # Fallback for test doubles; a real Firebase Admin SDK always has DELETE_FIELD.
+            patch["faceEnrollmentUntil"] = None
+        ref.update(patch)
+
+    def cleanup_rejections(self, now=None):
+        """Delete only tombstones whose expiresAt is at least 30 days old."""
+        instant = _as_utc_datetime(now or dt.datetime.now(dt.timezone.utc))
+        if instant is None:
+            raise ValueError("Waktu pembersihan tidak valid.")
+        expired_refs = []
+        for snap in self.db.collection("registration_rejections").stream():
+            record = snap.to_dict() or {}
+            expires_at = _as_utc_datetime(record.get("expiresAt"))
+            if expires_at is not None and expires_at <= instant:
+                expired_refs.append(snap.reference)
+        deleted = 0
+        # Stay below Firestore's 500-write batch limit.
+        for offset in range(0, len(expired_refs), 450):
+            batch = self.db.batch()
+            chunk = expired_refs[offset:offset + 450]
+            for ref in chunk:
+                batch.delete(ref)
+            batch.commit()
+            deleted += len(chunk)
+        return deleted
+
+    # --- absensi ---
+    def attendance(self, date_from, date_to):
+        q = self.db.collection("attendance").where("date", ">=", date_from).where("date", "<=", date_to)
+        rows = [(d.id, d.to_dict()) for d in q.stream()]
+        return sorted(rows, key=lambda x: (x[1].get("date", ""), x[1].get("name") or ""))
+
+    def absence_requests(self, limit=300):
+        q = self.db.collection("absences").order_by("ts", direction=self._fs.Query.DESCENDING).limit(limit)
+        return [(d.id, d.to_dict()) for d in q.stream()]
+
+    def late_permission_requests(self, limit=300):
+        q = self.db.collection("late_permissions").order_by("ts", direction=self._fs.Query.DESCENDING).limit(limit)
+        return [(d.id, d.to_dict()) for d in q.stream()]
+
+    def update_late_permission_status(self, request_id, status):
+        if status not in ("approved", "rejected"):
+            raise ValueError("Status izin terlambat tidak valid.")
+        ref = self.db.collection("late_permissions").document(request_id)
+        fields = {"status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP}
+        if status == "approved":
+            snap = ref.get()
+            data = snap.to_dict() or {}
+            fields["allowedTime"] = data.get("requestedTime", "08:31")
+        ref.update(fields)
+
+    def update_absence_status(self, request_id, status):
+        if status not in ("approved", "rejected"):
+            raise ValueError("Status pengajuan tidak valid.")
+        self.db.collection("absences").document(request_id).update({
+            "status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP
+        })
+
+    def overtime_requests(self, limit=500):
+        q = self.db.collection("overtimes").order_by("startAt", direction=self._fs.Query.DESCENDING).limit(limit)
+        return [(d.id, d.to_dict()) for d in q.stream()]
+
+    def update_overtime_status(self, request_id, status):
+        if status not in ("approved", "rejected"):
+            raise ValueError("Status lembur tidak valid.")
+        self.db.collection("overtimes").document(request_id).update({
+            "status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP
+        })
+
+    def attempts(self, limit=100):
+        q = self.db.collection("attempts").order_by("ts", direction=self._fs.Query.DESCENDING).limit(limit)
+        return [(d.id, d.to_dict()) for d in q.stream()]
+
+    # --- retensi foto ---
+    def last_purge(self):
+        return (self.db.collection("config").document("cleanup").get().to_dict() or {}).get("lastRun", "")
+
+    def run_purge(self, today):
+        n = self.supa.cleanup(today)
+        self.db.collection("config").document("cleanup").set(
+            {"lastRun": today.strftime("%Y-%m"), "deleted": n, "at": self._fs.SERVER_TIMESTAMP})
+        return n
+
+    def photo(self, path):
+        return self.supa.get(path)
+
+    def delete_photos(self, paths):
+        return self.supa.delete(paths)

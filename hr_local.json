@@ -1,0 +1,4 @@
+{
+  "service_account": "serviceAccount.json",
+  "supabase_secret_key": "a87cca5bd808fcbb5bc3d2668d58320a437c27d82022af37c86f2c9b4e873381"
+}
