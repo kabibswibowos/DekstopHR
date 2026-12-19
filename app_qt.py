@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -494,6 +495,93 @@ class PermissionApprovalsDialog(QDialog):
             QMessageBox.information(self, "Persetujuan izin", "Pilih pengajuan terlebih dahulu.")
             return
         self._on_review(key, status)
+
+
+class IndonesiaCalendarDialog(QDialog):
+    def __init__(self, backend: Backend, parent=None) -> None:
+        super().__init__(parent)
+        self.be = backend
+        self.setWindowTitle("Kalender Hari Libur Indonesia")
+        self.resize(760, 520)
+        self.setMinimumSize(620, 420)
+        self.setStyleSheet(STYLESHEET)
+        # Kalender resmi 2027 diinisialisasi satu kali saat belum ada data tahun tersebut.
+        try:
+            if not self.be.holidays(2027):
+                self.be.import_official_holidays_2027()
+        except Exception as exc:
+            QMessageBox.warning(self, "Kalender", f"Data kalender belum dapat disinkronkan: {exc}")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.addWidget(QLabel("Kalender Hari Libur Indonesia", objectName="pageTitle"))
+        root.addWidget(QLabel("Kelola hari libur nasional dan cuti bersama. Cuti bersama untuk perusahaan swasta tetap mengikuti kebijakan perusahaan.", objectName="pageDesc"))
+        bar = QHBoxLayout()
+        self.year = QComboBox()
+        for y in range(2026, 2036): self.year.addItem(str(y), y)
+        self.year.setCurrentText("2027")
+        self.year.currentIndexChanged.connect(self.reload_rows)
+        bar.addWidget(QLabel("Tahun:")); bar.addWidget(self.year); bar.addStretch()
+        bar.addWidget(_make_btn("Impor Kalender Resmi 2027", self.import_2027))
+        root.addLayout(bar)
+        self.table = _make_table([("date", "Tanggal", 110), ("type", "Jenis", 130), ("name", "Keterangan", 360), ("source", "Sumber", 180)], sortable=True)
+        root.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        actions.addWidget(_make_btn("Tambah", self.add_row))
+        actions.addWidget(_make_btn("Ubah", self.edit_row))
+        actions.addWidget(_make_btn("Hapus", self.delete_row, role="red"))
+        actions.addStretch()
+        actions.addWidget(_make_btn("Tutup", self.accept, role="navy"))
+        root.addLayout(actions)
+        self.reload_rows()
+
+    def reload_rows(self, *_):
+        try:
+            rows = self.be.holidays(self.year.currentData())
+            self.table.setRowCount(0)
+            for row in rows:
+                kind = "Hari Libur Nasional" if row.get("type") == "national" else "Cuti Bersama"
+                _set_row(self.table, self.table.rowCount(), [row.get("date", ""), kind, row.get("name", ""), row.get("source", "")], row_id=row.get("_id"))
+        except Exception as exc:
+            QMessageBox.critical(self, "Kalender", f"Gagal memuat kalender: {exc}")
+
+    def _edit(self, existing=None, existing_id=None):
+        dlg = QDialog(self); dlg.setWindowTitle("Data Kalender"); dlg.setStyleSheet(STYLESHEET); dlg.resize(420, 220)
+        form = QVBoxLayout(dlg)
+        form.addWidget(QLabel("Tanggal"))
+        date = QDateEdit(); date.setCalendarPopup(True); date.setDisplayFormat("yyyy-MM-dd"); date.setDate(QDate.fromString(existing[0], "yyyy-MM-dd") if existing else QDate(int(self.year.currentData()), 1, 1)); form.addWidget(date)
+        form.addWidget(QLabel("Jenis")); kind = QComboBox(); kind.addItem("Hari Libur Nasional", "national"); kind.addItem("Cuti Bersama", "joint_leave"); form.addWidget(kind)
+        if existing: kind.setCurrentIndex(max(0, kind.findData(existing[1])))
+        form.addWidget(QLabel("Nama / Keterangan")); name = QLineEdit(existing[2] if existing else ""); name.setPlaceholderText("Contoh: Hari Kemerdekaan RI"); form.addWidget(name)
+        buttons = QHBoxLayout(); buttons.addStretch(); save = _make_btn("Simpan", dlg.accept); cancel = _make_btn("Batal", dlg.reject, role="navy"); buttons.addWidget(save); buttons.addWidget(cancel); form.addLayout(buttons)
+        if dlg.exec() != QDialog.Accepted: return
+        try:
+            new_id = self.be.save_holiday(date.date().toString("yyyy-MM-dd"), name.text(), kind.currentData(), "Manual HR")
+            if existing_id and existing_id != new_id:
+                self.be.delete_holiday(existing_id)
+            self.year.setCurrentText(date.date().toString("yyyy")); self.reload_rows()
+        except Exception as exc: QMessageBox.warning(self, "Kalender", str(exc))
+
+    def add_row(self): self._edit()
+
+    def edit_row(self):
+        doc_id = _selected_id(self.table)
+        if not doc_id: QMessageBox.information(self, "Kalender", "Pilih tanggal yang akan diubah."); return
+        values = [self.table.item(self.table.currentRow(), c).text() if self.table.item(self.table.currentRow(), c) else "" for c in range(4)]
+        self._edit((values[0], "national" if values[1] == "Hari Libur Nasional" else "joint_leave", values[2]), existing_id=doc_id)
+
+    def delete_row(self):
+        doc_id = _selected_id(self.table)
+        if not doc_id: QMessageBox.information(self, "Kalender", "Pilih tanggal yang akan dihapus."); return
+        if QMessageBox.question(self, "Hapus tanggal", "Hapus data kalender yang dipilih?") == QMessageBox.Yes:
+            try: self.be.delete_holiday(doc_id); self.reload_rows()
+            except Exception as exc: QMessageBox.warning(self, "Kalender", str(exc))
+
+    def import_2027(self):
+        if QMessageBox.question(self, "Impor kalender 2027", "Impor 18 hari libur nasional dan 8 tanggal cuti bersama berdasarkan SKB 3 Menteri 2027? Data pada tanggal/jenis yang sama akan diperbarui.") != QMessageBox.Yes: return
+        try:
+            count = self.be.import_official_holidays_2027(); self.reload_rows()
+            QMessageBox.information(self, "Kalender", f"Berhasil mengimpor {count} tanggal kalender resmi 2027.")
+        except Exception as exc: QMessageBox.critical(self, "Kalender", f"Impor gagal: {exc}")
 
 
 class PhotoDialog(QDialog):
@@ -1208,6 +1296,9 @@ class HadirankuHRApp(QMainWindow):
         act_approval = QAction("Persetujuan Izin...", self)
         act_approval.triggered.connect(self.open_permission_approvals)
         m_att.addAction(act_approval)
+        act_calendar = QAction("Kalender Hari Libur Indonesia...", self)
+        act_calendar.triggered.connect(self.open_indonesia_calendar)
+        m_att.addAction(act_calendar)
 
         # Menu Karyawan
         m_emp = menubar.addMenu("&Karyawan")
@@ -1703,6 +1794,10 @@ class HadirankuHRApp(QMainWindow):
             result.append((key, [date_label, name, kind_label, reason, "Menunggu"]))
         return result
 
+    def open_indonesia_calendar(self) -> None:
+        dlg = IndonesiaCalendarDialog(self.be, self)
+        dlg.exec()
+
     def open_permission_approvals(self) -> None:
         try:
             self.pending_permission_rows = self._fetch_pending_permission_rows()
@@ -1814,6 +1909,7 @@ class HadirankuHRApp(QMainWindow):
             ("role", "Jabatan HR", 125),
             ("jabatan", "Posisi", 115),
             ("posisi", "Bagian", 130),
+            ("divisi", "Divisi", 110),
             ("jam", "Jam kerja", 90),
             ("hp", "Perangkat", 75),
             ("manager", "Koordinator", 120),
@@ -1861,6 +1957,11 @@ class HadirankuHRApp(QMainWindow):
         self.e_job_section = QLineEdit()
         self.e_job_section.setPlaceholderText("Mis. Operator CNC / Wirecut / Packing")
         r_layout.addWidget(self.e_job_section)
+
+        r_layout.addWidget(QLabel("Divisi", objectName="fieldLabel"))
+        self.e_division = QLineEdit()
+        self.e_division.setPlaceholderText("Mis. Produksi / Gudang / Administrasi")
+        r_layout.addWidget(self.e_division)
 
         jam_row = QHBoxLayout()
         jam_row.addWidget(QLabel("Masuk", objectName="fieldLabel"))
@@ -1956,6 +2057,7 @@ class HadirankuHRApp(QMainWindow):
                     ("Mandor/Koordinator" if e.get("isCoordinator") is True else "Karyawan"),
                     pos_val or "(kosong)",
                     sec_val or "—",
+                    e.get("division") or e.get("divisionName") or "—",
                     f"{e.get('workStart', '')}-{e.get('workEnd', '')}",
                     dev_state,
                     self._team_lead_name(e),
@@ -1964,9 +2066,10 @@ class HadirankuHRApp(QMainWindow):
             )
 
     @staticmethod
-    def _team_group_key(emp: dict) -> tuple[str, str]:
+    def _team_group_key(emp: dict) -> tuple[str, str, str]:
         return (" ".join(str(emp.get("position") or "").strip().casefold().split()),
-                " ".join(_get_job_section(emp).strip().casefold().split()))
+                " ".join(_get_job_section(emp).strip().casefold().split()),
+                " ".join(str(emp.get("division") or emp.get("divisionName") or "").strip().casefold().split()))
 
     def _team_lead_name(self, emp: dict) -> str:
         key = self._team_group_key(emp)
@@ -1992,6 +2095,7 @@ class HadirankuHRApp(QMainWindow):
         self.lbl_emp_history.setText(self._employee_history_summary(uid))
         self.e_pos.setText(str(e.get("position") or ""))
         self.e_job_section.setText(sec_val)
+        self.e_division.setText(str(e.get("division") or e.get("divisionName") or ""))
         self.e_start.setText(str(e.get("workStart") or config.WORK_START))
         self.e_end.setText(str(e.get("workEnd") or config.WORK_END))
         status_val = str(e.get("status") or "active")
@@ -2026,6 +2130,7 @@ class HadirankuHRApp(QMainWindow):
             return
         pos = self.e_pos.text().strip()
         job_sec = self.e_job_section.text().strip()
+        division = self.e_division.text().strip()
         st = self.cb_status.currentText()
         ws = self.e_start.text().strip()
         we = self.e_end.text().strip()
@@ -2041,7 +2146,7 @@ class HadirankuHRApp(QMainWindow):
         try:
             if current.get("isCoordinator") is True and (
                 not self.cb_coordinator.isChecked()
-                or self.be._team_group(current.get("position"), _get_job_section(current))[0] != self.be._team_group(pos, job_sec)[0]
+                or self.be._team_group(current.get("position"), _get_job_section(current), current.get("division") or current.get("divisionName"))[0] != self.be._team_group(pos, job_sec, division)[0]
             ):
                 ans = QMessageBox.question(self, "Konfirmasi perubahan Mandor",
                     "Anda akan mencabut atau memindahkan jabatan Mandor/Koordinator.\n"
@@ -2049,21 +2154,21 @@ class HadirankuHRApp(QMainWindow):
                 if ans != QMessageBox.Yes:
                     return
             if self.cb_coordinator.isChecked():
-                key = self.be._team_group(pos, job_sec)[0]
+                key = self.be._team_group(pos, job_sec, division)[0]
                 for other_uid, other in self.employees.items():
                     if other_uid != self.sel_uid and other.get("status") == "active" and other.get("isCoordinator") is True:
-                        other_key = self.be._team_group(other.get("position"), _get_job_section(other))[0]
+                        other_key = self.be._team_group(other.get("position"), _get_job_section(other), other.get("division") or other.get("divisionName"))[0]
                         if other_key == key:
                             raise ValueError(f"Bagian/posisi ini sudah memiliki Mandor/Koordinator: {other.get('name') or other_uid}.")
                 ans = QMessageBox.question(self, "Konfirmasi Mandor/Koordinator",
                     f"Tetapkan {current.get('name', 'karyawan ini')} sebagai Mandor/Koordinator?\n\n"
-                    f"Posisi: {pos or '—'}\nBagian: {job_sec or '—'}\n\n"
-                    "Seluruh karyawan aktif dengan posisi dan bagian yang sama akan otomatis menjadi anak buah.")
+                    f"Posisi: {pos or '—'}\nBagian: {job_sec or '—'}\nDivisi: {division or '—'}\n\n"
+                    "Seluruh karyawan aktif dengan posisi, bagian, dan divisi yang sama akan otomatis menjadi anak buah.")
                 if ans != QMessageBox.Yes:
                     return
             self.be.save_employee_profile(self.sel_uid,
                                           is_coordinator=self.cb_coordinator.isChecked(),
-                                          position=pos, workArea=job_sec, status=st, workStart=ws, workEnd=we)
+                                          position=pos, workArea=job_sec, division=division, status=st, workStart=ws, workEnd=we)
         except Exception as exc:
             QMessageBox.critical(self, "Gagal menyimpan karyawan", str(exc))
             return
@@ -2440,24 +2545,27 @@ class HadirankuHRApp(QMainWindow):
             layout,
             "Aktivitas karyawan",
             "Lembur",
-            "Catatan mulai dan selesai lembur serta konfirmasi Mandor. HRD dapat memeriksa pelaksanaan sebelum rekap final.",
+            "Persetujuan Mandor adalah keputusan final untuk anggota tim. HR hanya mengonfirmasi lembur karyawan tanpa Mandor.",
         )
         panel, p_layout = _make_panel("Daftar aktivitas lembur")
 
         bar = QHBoxLayout()
         bar.addWidget(_make_btn("Muat ulang", self.load_overtimes))
+        bar.addWidget(_make_btn("Konfirmasi HR (karyawan mandiri)", self.confirm_selected_standalone_overtime, role="primary"))
         bar.addStretch()
         p_layout.addLayout(bar)
 
         cols = [
             ("tanggal", "Tanggal", 100),
             ("nama", "Nama karyawan", 160),
-            ("mulai", "Mulai", 80),
-            ("selesai", "Selesai", 80),
+            ("pekerjaan", "Pekerjaan lembur", 240),
+            ("mandor", "Mandor penanggung jawab", 170),
+            ("akhir_pengajuan", "Target selesai", 95),
+            ("mulai", "Mulai aktual", 85),
+            ("selesai", "Selesai aktual", 85),
             ("durasi", "Durasi", 95),
-            ("alasan", "Alasan", 280),
-            ("status", "Status", 95),
-            ("manager", "Konfirmasi Mandor", 140),
+            ("status", "Status pengajuan", 125),
+            ("manager", "Persetujuan Mandor", 140),
         ]
         self.tv_overtime = _make_table(cols, sortable=True)
         p_layout.addWidget(self.tv_overtime)
@@ -2476,24 +2584,64 @@ class HadirankuHRApp(QMainWindow):
             minutes = int(r.get("durationMinutes") or 0)
             if start and end and hasattr(start, "timestamp") and hasattr(end, "timestamp"):
                 minutes = max(0, int((end - start).total_seconds() // 60))
-            duration = f"{minutes // 60}j {minutes % 60}m" if end else "Berlangsung"
-            emp_name = r.get("name") or self.employees.get(r.get("uid"), {}).get("name", r.get("uid", ""))
+            duration = f"{minutes // 60}j {minutes % 60}m" if end else ("Berlangsung" if start else "—")
+            uid = str(r.get("uid") or "")
+            emp_name = r.get("name") or self.employees.get(uid, {}).get("name", uid)
+            manager_uid = str(r.get("managerUid") or "")
+            manager_name = (self.employees.get(manager_uid, {}).get("name") or manager_uid or
+                            ("Tanpa Mandor" if r.get("approvalRoute") == "hr_standalone" else "Belum ditetapkan"))
+            status = str(r.get("status") or "unknown").lower()
+            status_labels = {
+                "pending": "Menunggu Mandor", "approved": "Disetujui Mandor",
+                "rejected": "Ditolak Mandor", "active": "Sedang lembur",
+                "completed": "Selesai · Mandor", "hr_pending": "Menunggu HR (mandiri)",
+                "completed_pending_hr": "Selesai · menunggu HR", "hr_confirmed": "Dikonfirmasi HR",
+                "completed_hr_confirmed": "Selesai · HR dikonfirmasi",
+            }
+            approval = {"pending": "Menunggu Mandor", "approved": "Final · Mandor", "rejected": "Ditolak",
+                        "active": "Final · Mandor", "completed": "Final · Mandor",
+                        "hr_pending": "Perlu konfirmasi HR", "completed_pending_hr": "Perlu konfirmasi HR",
+                        "hr_confirmed": "Dikonfirmasi HR", "completed_hr_confirmed": "Dikonfirmasi HR"}.get(status, "—")
+            requested_end = str(r.get("endTime") or "")
+            if not requested_end and r.get("scheduledEndAt"):
+                requested_end = fmt(r.get("scheduledEndAt"))
             _set_row(
                 self.tv_overtime,
                 self.tv_overtime.rowCount(),
                 [
                     _fmt_date_id(r.get("date", "")),
                     emp_name,
+                    r.get("reason", ""),
+                    manager_name,
+                    requested_end or "—",
                     fmt(start),
                     fmt(end),
                     duration,
-                    r.get("reason", ""),
-                    r.get("status", "active"),
-                    "Sudah dikonfirmasi" if r.get("managerConfirmed") else ("Menunggu Mandor" if r.get("status") == "completed" else "—"),
+                    status_labels.get(status, status.title()),
+                    approval,
                 ],
                 row_id=rid,
             )
         self.say(f"{len(self.overtime_rows)} aktivitas lembur dimuat.")
+
+    def confirm_selected_standalone_overtime(self) -> None:
+        rid = _selected_id(self.tv_overtime)
+        if not rid:
+            QMessageBox.information(self, "Konfirmasi HR", "Pilih dahulu pengajuan lembur karyawan mandiri.")
+            return
+        row = self.overtime_rows.get(rid, {})
+        if row.get("approvalRoute") != "hr_standalone" or row.get("status") != "completed_pending_hr":
+            QMessageBox.information(self, "Konfirmasi HR", "Konfirmasi HR tersedia setelah karyawan mandiri menyelesaikan lembur dan absen pulang.")
+            return
+        name = row.get("name") or row.get("uid") or "Karyawan"
+        if QMessageBox.question(self, "Konfirmasi lembur mandiri", f"Konfirmasi catatan lembur {name}?") != QMessageBox.Yes:
+            return
+        try:
+            self.be.confirm_standalone_overtime(rid)
+            self.load_overtimes()
+            self.say(f"Lembur mandiri {name} dikonfirmasi HR.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Konfirmasi lembur", str(exc))
 
     def _poll_overtime_notifications(self) -> None:
         try:
@@ -2502,12 +2650,17 @@ class HadirankuHRApp(QMainWindow):
             for rid, row in rows:
                 state = (row.get("status"), str(row.get("startAt")), str(row.get("endAt")))
                 previous = self._overtime_seen.get(rid)
+                name = row.get("name") or self.employees.get(str(row.get("uid") or ""), {}).get("name") or row.get("uid", "Karyawan")
                 if previous is None and self._overtime_poll_initialized:
-                    name = row.get("name") or row.get("uid", "Karyawan")
-                    changed.append(f"{name}: mulai lembur")
+                    route = row.get("approvalRoute")
+                    changed.append(f"{name}: " + ("lembur mandiri menunggu konfirmasi HR" if route == "hr_standalone" else "pengajuan lembur baru, menunggu Mandor"))
                 elif previous is not None and previous != state:
-                    name = row.get("name") or row.get("uid", "Karyawan")
-                    changed.append(f"{name}: {'mulai lembur' if row.get('status') == 'active' else 'lembur selesai'}")
+                    status = str(row.get("status") or "").lower()
+                    event = {"approved": "pengajuan lembur disetujui Mandor",
+                             "rejected": "pengajuan lembur ditolak Mandor",
+                             "active": "mulai lembur",
+                             "completed": "lembur selesai"}.get(status, "status lembur berubah")
+                    changed.append(f"{name}: {event}")
                 self._overtime_seen[rid] = state
             self._overtime_poll_initialized = True
             if changed:

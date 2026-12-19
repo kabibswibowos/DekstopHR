@@ -150,13 +150,16 @@ class Backend:
         ref.update(fields)
 
     @staticmethod
-    def _team_group(position, work_area):
+    def _team_group(position, work_area, division=""):
         def norm(value):
             value = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
             return " ".join(value.split())
-        pos, area = norm(position), norm(work_area)
-        raw = f"{pos}\x1f{area}"
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest(), pos, area
+        pos, area, div = norm(position), norm(work_area), norm(division)
+        parts = [pos, area]
+        if div:
+            parts.append(div)
+        raw = "\x1f".join(parts)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest(), pos, area, div
 
     def save_employee_profile(self, uid, is_coordinator=False, **fields):
         """Save profile and atomically enforce one active coordinator per position/area."""
@@ -166,13 +169,14 @@ class Backend:
         status = fields.get("status", data.get("status"))
         position = fields.get("position", data.get("position", ""))
         work_area = fields.get("workArea", data.get("workArea", ""))
-        group_key, norm_position, norm_area = self._team_group(position, work_area)
+        division = fields.get("division", data.get("division", data.get("divisionName", "")))
+        group_key, norm_position, norm_area, norm_division = self._team_group(position, work_area, division)
         if is_coordinator and status != "active":
             raise ValueError("Mandor/Koordinator harus berstatus aktif.")
         if is_coordinator and not norm_position:
             raise ValueError("Isi posisi/bagian sebelum menetapkan Mandor/Koordinator.")
 
-        old_key = str(data.get("teamGroupKey") or self._team_group(data.get("position"), data.get("workArea"))[0])
+        old_key = str(data.get("teamGroupKey") or self._team_group(data.get("position"), data.get("workArea"), data.get("division", data.get("divisionName", "")))[0])
         old_role = bool(data.get("isCoordinator", False))
         group_ref = self.db.collection("team_groups").document(group_key)
         old_group_ref = self.db.collection("team_groups").document(old_key)
@@ -184,13 +188,13 @@ class Backend:
                     continue
                 od = other.to_dict() or {}
                 if od.get("status") == "active" and od.get("isCoordinator") is True:
-                    other_key = str(od.get("teamGroupKey") or self._team_group(od.get("position"), od.get("workArea"))[0])
+                    other_key = self._team_group(od.get("position"), od.get("workArea") or od.get("jobSection"), od.get("division", od.get("divisionName", "")))[0]
                     if other_key == group_key:
                         raise ValueError(f"Bagian/posisi ini sudah memiliki Mandor/Koordinator: {od.get('name') or other.id}. Cabut atau pindahkan jabatan tersebut terlebih dahulu.")
 
         fields.update({"teamGroupKey": group_key, "isCoordinator": bool(is_coordinator),
                        "teamGroupLabel": " / ".join(x for x in (str(position or '').strip(), str(work_area or '').strip()) if x),
-                       "teamAssignmentUpdatedAt": self._fs.SERVER_TIMESTAMP,
+                       "division": division or "", "teamAssignmentUpdatedAt": self._fs.SERVER_TIMESTAMP,
                        "managerUid": self._fs.DELETE_FIELD})
         transaction = self.db.transaction()
         @self._fs.transactional
@@ -206,7 +210,8 @@ class Backend:
                 raise ValueError("Bagian/posisi ini sudah memiliki Mandor/Koordinator lain. Muat ulang data HR.")
             if is_coordinator:
                 tx.set(group_ref, {"coordinatorUid": uid, "position": str(position or '').strip(),
-                                   "workArea": str(work_area or '').strip(), "updatedAt": self._fs.SERVER_TIMESTAMP})
+                                   "workArea": str(work_area or '').strip(), "division": str(division or '').strip(),
+                                   "updatedAt": self._fs.SERVER_TIMESTAMP})
             elif lock_snap.exists and lock_owner == uid:
                 tx.delete(group_ref)
             if old_key != group_key and old_lock_snap.exists and old_lock_snap.get("coordinatorUid") == uid:
@@ -370,15 +375,36 @@ class Backend:
         return {d.get("employeeUid"): d.to_dict() for d in docs if d.get("employeeUid")}
 
     def overtime_requests(self, limit=500):
-        q = self.db.collection("overtimes").order_by("startAt", direction=self._fs.Query.DESCENDING).limit(limit)
-        return [(d.id, d.to_dict()) for d in q.stream()]
+        """Return both new Mandor requests and legacy overtime records.
 
-    def update_overtime_status(self, request_id, status):
-        if status not in ("approved", "rejected"):
-            raise ValueError("Status lembur tidak valid.")
-        self.db.collection("overtimes").document(request_id).update({
-            "status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP
-        })
+        New requests may not have startAt yet, so do not order the Firestore
+        query by that optional field (which would hide pending requests).
+        """
+        docs = list(self.db.collection("overtimes").stream())
+        rows = [(d.id, d.to_dict() or {}) for d in docs]
+        def sort_key(item):
+            row = item[1]
+            stamp = (_as_utc_datetime(row.get("createdAt")) or
+                     _as_utc_datetime(row.get("startAt")) or
+                     _as_utc_datetime(row.get("requestedAt")))
+            return stamp.timestamp() if stamp else 0
+        rows.sort(key=sort_key, reverse=True)
+        return rows[:max(1, int(limit))]
+
+    def confirm_standalone_overtime(self, request_id):
+        ref = self.db.collection("overtimes").document(str(request_id))
+        snap = ref.get()
+        if not snap.exists:
+            raise ValueError("Data lembur tidak ditemukan.")
+        row = snap.to_dict() or {}
+        if row.get("approvalRoute") != "hr_standalone" or row.get("status") not in ("hr_pending", "completed_pending_hr"):
+            raise ValueError("Konfirmasi HR hanya berlaku untuk karyawan tanpa Mandor yang belum diperiksa.")
+        if row.get("status") != "completed_pending_hr":
+            raise ValueError("HR dapat mengonfirmasi setelah karyawan menyelesaikan lembur dan absen pulang.")
+        new_status = "completed_hr_confirmed"
+        ref.update({"status": new_status, "hrReviewedAt": self._fs.SERVER_TIMESTAMP,
+                    "hrReviewedBy": "desktop_hr"})
+        return new_status
 
     # --- retensi foto ---
     def last_purge(self):
@@ -389,6 +415,72 @@ class Backend:
         self.db.collection("config").document("cleanup").set(
             {"lastRun": today.strftime("%Y-%m"), "deleted": n, "at": self._fs.SERVER_TIMESTAMP})
         return n
+
+
+    # --- kalender hari libur Indonesia ---
+    def holidays(self, year=None):
+        query = self.db.collection("holidays")
+        rows = []
+        for snap in query.stream():
+            row = snap.to_dict() or {}
+            row["_id"] = snap.id
+            date_value = str(row.get("date") or "")
+            if year is None or date_value.startswith(f"{int(year):04d}-"):
+                rows.append(row)
+        return sorted(rows, key=lambda r: (str(r.get("date") or ""), str(r.get("type") or "")))
+
+    def save_holiday(self, date_value, name, kind, source="SKB 3 Menteri"):
+        date_value = str(date_value).strip()
+        dt.date.fromisoformat(date_value)
+        name = str(name).strip()
+        if not name:
+            raise ValueError("Nama hari libur wajib diisi.")
+        if kind not in ("national", "joint_leave"):
+            raise ValueError("Jenis tanggal tidak valid.")
+        doc_id = f"{date_value}_{kind}"
+        self.db.collection("holidays").document(doc_id).set({
+            "date": date_value, "name": name, "type": kind,
+            "year": int(date_value[:4]), "source": str(source or "Manual HR"),
+            "updatedAt": self._fs.SERVER_TIMESTAMP,
+        }, merge=True)
+        return doc_id
+
+    def delete_holiday(self, doc_id):
+        self.db.collection("holidays").document(str(doc_id)).delete()
+
+    def import_official_holidays_2027(self):
+        # SKB 3 Menteri: 1205/2026, 3/2026, dan 2/2026.
+        rows = [
+            ("2027-01-01", "Tahun Baru 2027 Masehi", "national"),
+            ("2027-01-05", "Isra Mikraj Nabi Muhammad SAW 1448 H", "national"),
+            ("2027-02-06", "Tahun Baru Imlek 2578 Kongzili", "national"),
+            ("2027-03-08", "Hari Suci Nyepi (Tahun Baru Saka 1949)", "national"),
+            ("2027-03-10", "Idulfitri 1448 Hijriah", "national"),
+            ("2027-03-11", "Idulfitri 1448 Hijriah", "national"),
+            ("2027-03-26", "Wafat Yesus Kristus", "national"),
+            ("2027-03-28", "Kebangkitan Yesus Kristus (Paskah)", "national"),
+            ("2027-05-01", "Hari Buruh Internasional", "national"),
+            ("2027-05-06", "Kenaikan Yesus Kristus", "national"),
+            ("2027-05-17", "Iduladha 1448 Hijriah", "national"),
+            ("2027-05-20", "Hari Raya Waisak 2571 BE", "national"),
+            ("2027-06-01", "Hari Lahir Pancasila", "national"),
+            ("2027-06-06", "1 Muharam Tahun Baru Islam 1449 H", "national"),
+            ("2027-08-15", "Maulid Nabi Muhammad SAW", "national"),
+            ("2027-08-17", "Proklamasi Kemerdekaan RI", "national"),
+            ("2027-12-25", "Kelahiran Yesus Kristus (Natal)", "national"),
+            ("2027-12-26", "Isra Mikraj Nabi Muhammad SAW 1449 H", "national"),
+            ("2027-02-05", "Cuti Bersama Tahun Baru Imlek", "joint_leave"),
+            ("2027-03-09", "Cuti Bersama Idulfitri 1448 H", "joint_leave"),
+            ("2027-03-12", "Cuti Bersama Idulfitri 1448 H", "joint_leave"),
+            ("2027-03-15", "Cuti Bersama Idulfitri 1448 H", "joint_leave"),
+            ("2027-03-25", "Cuti Bersama Wafat Yesus Kristus", "joint_leave"),
+            ("2027-05-18", "Cuti Bersama Iduladha 1448 H", "joint_leave"),
+            ("2027-05-19", "Cuti Bersama Hari Raya Waisak", "joint_leave"),
+            ("2027-12-24", "Cuti Bersama Natal", "joint_leave"),
+        ]
+        for date_value, name, kind in rows:
+            self.save_holiday(date_value, name, kind, "SKB 3 Menteri 1205/2026, 3/2026, 2/2026")
+        return len(rows)
 
     def photo(self, path):
         return self.supa.get(path)
