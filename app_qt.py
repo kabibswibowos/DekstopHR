@@ -1811,11 +1811,12 @@ class HadirankuHRApp(QMainWindow):
             ("nama", "Nama", 150),
             ("email", "Email", 180),
             ("status", "Status", 75),
-            ("jabatan", "Jabatan", 115),
-            ("posisi", "Posisi Pekerjaan", 130),
+            ("role", "Jabatan HR", 125),
+            ("jabatan", "Posisi", 115),
+            ("posisi", "Bagian", 130),
             ("jam", "Jam kerja", 90),
             ("hp", "Perangkat", 75),
-            ("manager", "Mandor", 120),
+            ("manager", "Koordinator", 120),
         ]
         self.tv_emp = _make_table(cols, sortable=True)
         self.tv_emp.itemSelectionChanged.connect(lambda: self._on_emp_table_select(self.tv_emp))
@@ -1881,12 +1882,7 @@ class HadirankuHRApp(QMainWindow):
         r_layout.addWidget(QLabel("Pengawasan Tim", objectName="fieldLabel"))
         self.cb_coordinator = QCheckBox("Akun ini adalah Mandor / Koordinator")
         r_layout.addWidget(self.cb_coordinator)
-        r_layout.addWidget(QLabel("Atasan / Mandor langsung", objectName="fieldLabel"))
-        self.cb_manager = QComboBox()
-        self.cb_manager.addItem("Tidak ada / bukan anak buah", "")
-        self.cb_coordinator.toggled.connect(self.cb_manager.setDisabled)
-        r_layout.addWidget(self.cb_manager)
-        r_layout.addWidget(QLabel("Mandor dapat melihat daftar anak buah dan memverifikasi kehadiran mereka. Penugasan tidak mengubah jabatan karyawan.", objectName="muted"))
+        r_layout.addWidget(QLabel("Satu Mandor/Koordinator untuk setiap kombinasi posisi dan bagian. Anak buah akan ditentukan otomatis dari kombinasi yang sama.", objectName="muted"))
 
         r_layout.addSpacing(4)
         r_layout.addWidget(_make_btn("Tetapkan jabatan & posisi / simpan", self.save_employee))
@@ -1957,30 +1953,29 @@ class HadirankuHRApp(QMainWindow):
                     e.get("name", ""),
                     e.get("email", ""),
                     e.get("status", ""),
+                    ("Mandor/Koordinator" if e.get("isCoordinator") is True else "Karyawan"),
                     pos_val or "(kosong)",
                     sec_val or "—",
                     f"{e.get('workStart', '')}-{e.get('workEnd', '')}",
                     dev_state,
-                    self.employees.get(str(e.get("managerUid") or ""), {}).get("name", "—"),
+                    self._team_lead_name(e),
                 ],
                 row_id=uid,
             )
-        self._refresh_manager_choices()
 
-    def _refresh_manager_choices(self) -> None:
-        if not hasattr(self, "cb_manager"):
-            return
-        selected = self.cb_manager.currentData()
-        self.cb_manager.blockSignals(True)
-        self.cb_manager.clear()
-        self.cb_manager.addItem("Tidak ada / bukan anak buah", "")
-        managers = [(uid, e) for uid, e in self.employees.items()
-                    if e.get("status") == "active" and e.get("isCoordinator") is True]
-        for uid, e in sorted(managers, key=lambda x: str(x[1].get("name", "")).casefold()):
-            self.cb_manager.addItem(f"{e.get('name', uid)} · {e.get('position', 'Mandor')}", uid)
-        idx = self.cb_manager.findData(selected)
-        self.cb_manager.setCurrentIndex(idx if idx >= 0 else 0)
-        self.cb_manager.blockSignals(False)
+    @staticmethod
+    def _team_group_key(emp: dict) -> tuple[str, str]:
+        return (" ".join(str(emp.get("position") or "").strip().casefold().split()),
+                " ".join(_get_job_section(emp).strip().casefold().split()))
+
+    def _team_lead_name(self, emp: dict) -> str:
+        key = self._team_group_key(emp)
+        for uid, candidate in self.employees.items():
+            if uid != str(emp.get("uid") or "") and candidate.get("status") == "active" and candidate.get("isCoordinator") is True and self._team_group_key(candidate) == key:
+                return str(candidate.get("name") or uid)
+        if emp.get("isCoordinator") is True and emp.get("status") == "active":
+            return str(emp.get("name") or "Mandor")
+        return "—"
 
     def _on_emp_table_select(self, tv: QTableWidget) -> None:
         uid = _selected_id(tv)
@@ -2004,10 +1999,6 @@ class HadirankuHRApp(QMainWindow):
         if idx >= 0:
             self.cb_status.setCurrentIndex(idx)
         self.cb_coordinator.setChecked(bool(e.get("isCoordinator", False)))
-        self._refresh_manager_choices()
-        manager_idx = self.cb_manager.findData(str(e.get("managerUid") or ""))
-        self.cb_manager.setCurrentIndex(manager_idx if manager_idx >= 0 else 0)
-        self.cb_manager.setEnabled(not self.cb_coordinator.isChecked())
 
         photo_path = e.get("masterPhoto") or f"master/{uid}.jpg"
         try:
@@ -2048,10 +2039,29 @@ class HadirankuHRApp(QMainWindow):
             QMessageBox.critical(self, "Jabatan", "Isi jabatan sebelum mengaktifkan.")
             return
         try:
-            manager_uid = "" if self.cb_coordinator.isChecked() else str(self.cb_manager.currentData() or "")
-            if manager_uid == self.sel_uid:
-                raise ValueError("Karyawan tidak dapat menjadi Mandor bagi dirinya sendiri.")
-            self.be.save_employee_profile(self.sel_uid, manager_uid=manager_uid,
+            if current.get("isCoordinator") is True and (
+                not self.cb_coordinator.isChecked()
+                or self.be._team_group(current.get("position"), _get_job_section(current))[0] != self.be._team_group(pos, job_sec)[0]
+            ):
+                ans = QMessageBox.question(self, "Konfirmasi perubahan Mandor",
+                    "Anda akan mencabut atau memindahkan jabatan Mandor/Koordinator.\n"
+                    "Daftar anak buah akan otomatis mengikuti Mandor yang aktif pada bagian/posisi masing-masing.\n\nLanjutkan?")
+                if ans != QMessageBox.Yes:
+                    return
+            if self.cb_coordinator.isChecked():
+                key = self.be._team_group(pos, job_sec)[0]
+                for other_uid, other in self.employees.items():
+                    if other_uid != self.sel_uid and other.get("status") == "active" and other.get("isCoordinator") is True:
+                        other_key = self.be._team_group(other.get("position"), _get_job_section(other))[0]
+                        if other_key == key:
+                            raise ValueError(f"Bagian/posisi ini sudah memiliki Mandor/Koordinator: {other.get('name') or other_uid}.")
+                ans = QMessageBox.question(self, "Konfirmasi Mandor/Koordinator",
+                    f"Tetapkan {current.get('name', 'karyawan ini')} sebagai Mandor/Koordinator?\n\n"
+                    f"Posisi: {pos or '—'}\nBagian: {job_sec or '—'}\n\n"
+                    "Seluruh karyawan aktif dengan posisi dan bagian yang sama akan otomatis menjadi anak buah.")
+                if ans != QMessageBox.Yes:
+                    return
+            self.be.save_employee_profile(self.sel_uid,
                                           is_coordinator=self.cb_coordinator.isChecked(),
                                           position=pos, workArea=job_sec, status=st, workStart=ws, workEnd=we)
         except Exception as exc:
@@ -2121,9 +2131,14 @@ class HadirankuHRApp(QMainWindow):
             attendance_by_uid = {str(row.get("uid")): row for _rid, row in self.be.attendance(today, today) if row.get("uid")}
             groups = {}
             for uid, e in self.employees.items():
-                manager = str(e.get("managerUid") or "")
-                if manager and e.get("status") == "active":
-                    groups.setdefault(manager, []).append((uid, e))
+                if e.get("status") != "active" or e.get("isCoordinator") is True:
+                    continue
+                key = self._team_group_key(e)
+                manager_pair = next(((mid, m) for mid, m in self.employees.items()
+                    if m.get("status") == "active" and m.get("isCoordinator") is True and self._team_group_key(m) == key), None)
+                if manager_pair:
+                    manager_uid, manager = manager_pair
+                    groups.setdefault(manager_uid, []).append((uid, e))
             for manager_uid, members in sorted(groups.items(), key=lambda x: str(self.employees.get(x[0], {}).get("name", "")).casefold()):
                 manager = self.employees.get(manager_uid, {})
                 checked = 0

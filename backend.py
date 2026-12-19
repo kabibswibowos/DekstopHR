@@ -6,6 +6,8 @@ source maupun .exe.
 import datetime as dt
 import json
 import os
+import hashlib
+import unicodedata
 import sys
 
 import config
@@ -147,37 +149,75 @@ class Backend:
             raise ValueError("Status pendaftar hanya boleh diubah melalui tindakan alur rekrutmen.")
         ref.update(fields)
 
-    def save_employee_profile(self, uid, manager_uid="", is_coordinator=False, **fields):
-        """Validate HR team assignment and save the employee profile in one Firestore update."""
+    @staticmethod
+    def _team_group(position, work_area):
+        def norm(value):
+            value = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
+            return " ".join(value.split())
+        pos, area = norm(position), norm(work_area)
+        raw = f"{pos}\x1f{area}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest(), pos, area
+
+    def save_employee_profile(self, uid, is_coordinator=False, **fields):
+        """Save profile and atomically enforce one active coordinator per position/area."""
         ref, data = self._employee_ref_and_data(uid)
         if data.get("status") in ("pending", "invited", "face_ready") and fields.get("status", data.get("status")) != data.get("status"):
             raise ValueError("Status pendaftar hanya boleh diubah melalui tindakan alur rekrutmen.")
-        manager_uid = str(manager_uid or "").strip()
-        if manager_uid == uid:
-            raise ValueError("Karyawan tidak dapat menjadi Mandor bagi dirinya sendiri.")
-        if is_coordinator and manager_uid:
-            raise ValueError("Akun koordinator tidak boleh sekaligus ditugaskan sebagai anak buah.")
-        if manager_uid:
-            manager = self.db.collection("employees").document(manager_uid).get()
-            if not manager.exists or manager.get("status") != "active" or manager.get("isCoordinator") is not True:
-                raise ValueError("Pilih Mandor aktif yang sudah ditetapkan HR.")
-        children = list(self.db.collection("employees").where("managerUid", "==", uid).limit(1).stream())
-        if children and (not is_coordinator or fields.get("status", data.get("status")) != "active"):
-            raise ValueError("Mandor ini masih memiliki anak buah. Pindahkan anak buah ke Mandor lain sebelum menonaktifkan atau mencabut perannya.")
-        old_manager = str(data.get("managerUid") or "")
+        status = fields.get("status", data.get("status"))
+        position = fields.get("position", data.get("position", ""))
+        work_area = fields.get("workArea", data.get("workArea", ""))
+        group_key, norm_position, norm_area = self._team_group(position, work_area)
+        if is_coordinator and status != "active":
+            raise ValueError("Mandor/Koordinator harus berstatus aktif.")
+        if is_coordinator and not norm_position:
+            raise ValueError("Isi posisi/bagian sebelum menetapkan Mandor/Koordinator.")
+
+        old_key = str(data.get("teamGroupKey") or self._team_group(data.get("position"), data.get("workArea"))[0])
         old_role = bool(data.get("isCoordinator", False))
-        fields.update({"managerUid": manager_uid or self._fs.DELETE_FIELD,
-                       "isCoordinator": bool(is_coordinator),
-                       "teamAssignmentUpdatedAt": self._fs.SERVER_TIMESTAMP})
-        batch = self.db.batch()
-        batch.update(ref, fields)
-        if old_manager != manager_uid or old_role != bool(is_coordinator):
-            event_ref = self.db.collection("team_assignment_history").document()
-            batch.set(event_ref, {"employeeUid": uid, "oldManagerUid": old_manager or None,
-                                  "newManagerUid": manager_uid or None, "oldIsCoordinator": old_role,
-                                  "newIsCoordinator": bool(is_coordinator),
-                                  "changedAt": self._fs.SERVER_TIMESTAMP})
-        batch.commit()
+        group_ref = self.db.collection("team_groups").document(group_key)
+        old_group_ref = self.db.collection("team_groups").document(old_key)
+
+        # Backward-compatible guard: detect an existing coordinator in legacy records.
+        if is_coordinator:
+            for other in self.db.collection("employees").stream():
+                if other.id == uid:
+                    continue
+                od = other.to_dict() or {}
+                if od.get("status") == "active" and od.get("isCoordinator") is True:
+                    other_key = str(od.get("teamGroupKey") or self._team_group(od.get("position"), od.get("workArea"))[0])
+                    if other_key == group_key:
+                        raise ValueError(f"Bagian/posisi ini sudah memiliki Mandor/Koordinator: {od.get('name') or other.id}. Cabut atau pindahkan jabatan tersebut terlebih dahulu.")
+
+        fields.update({"teamGroupKey": group_key, "isCoordinator": bool(is_coordinator),
+                       "teamGroupLabel": " / ".join(x for x in (str(position or '').strip(), str(work_area or '').strip()) if x),
+                       "teamAssignmentUpdatedAt": self._fs.SERVER_TIMESTAMP,
+                       "managerUid": self._fs.DELETE_FIELD})
+        transaction = self.db.transaction()
+        @self._fs.transactional
+        def save(tx):
+            current_snap = ref.get(transaction=tx)
+            if not current_snap.exists:
+                raise ValueError("Data karyawan tidak ditemukan.")
+            current = current_snap.to_dict() or {}
+            lock_snap = group_ref.get(transaction=tx)
+            old_lock_snap = old_group_ref.get(transaction=tx) if old_key != group_key else lock_snap
+            lock_owner = lock_snap.get("coordinatorUid") if lock_snap.exists else ""
+            if is_coordinator and lock_owner and lock_owner != uid:
+                raise ValueError("Bagian/posisi ini sudah memiliki Mandor/Koordinator lain. Muat ulang data HR.")
+            if is_coordinator:
+                tx.set(group_ref, {"coordinatorUid": uid, "position": str(position or '').strip(),
+                                   "workArea": str(work_area or '').strip(), "updatedAt": self._fs.SERVER_TIMESTAMP})
+            elif lock_snap.exists and lock_owner == uid:
+                tx.delete(group_ref)
+            if old_key != group_key and old_lock_snap.exists and old_lock_snap.get("coordinatorUid") == uid:
+                tx.delete(old_group_ref)
+            tx.update(ref, fields)
+            if bool(current.get("isCoordinator", False)) != bool(is_coordinator) or old_key != group_key:
+                event_ref = self.db.collection("team_assignment_history").document()
+                tx.set(event_ref, {"employeeUid": uid, "oldTeamGroupKey": old_key,
+                                   "newTeamGroupKey": group_key, "oldIsCoordinator": bool(current.get("isCoordinator", False)),
+                                   "newIsCoordinator": bool(is_coordinator), "changedAt": self._fs.SERVER_TIMESTAMP})
+        save(transaction)
 
     def delete_employee(self, uid):
         self.db.collection("employees").document(uid).delete()
