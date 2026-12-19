@@ -8,7 +8,7 @@ import webbrowser
 from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt, QTimer, QDate, QTime
-from PySide6.QtGui import QAction, QCursor, QKeySequence, QPixmap
+from PySide6.QtGui import QAction, QCursor, QKeySequence, QPixmap, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 import config
 from backend import Backend, SetupError
@@ -449,6 +450,192 @@ class DashboardDetailDialog(QDialog):
         footer.addWidget(_make_btn("Tutup", self.accept, role="navy"))
         root.addLayout(footer)
 
+class EmployeeIdQrDialog(QDialog):
+    """Kelola ID dan QR untuk karyawan aktif, termasuk karyawan lama."""
+    def __init__(self, backend: Backend, on_changed=None, parent=None) -> None:
+        super().__init__(parent)
+        self.be = backend
+        self.on_changed = on_changed
+        self.employees: dict[str, dict] = {}
+        self.selected_uid: str | None = None
+        self.qr_image: QImage | None = None
+        self.setWindowTitle("ID & QR Karyawan")
+        self.resize(900, 570)
+        self.setMinimumSize(760, 480)
+        self.setStyleSheet(STYLESHEET)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(9)
+        root.addWidget(QLabel("ID & QR Karyawan", objectName="pageTitle"))
+        desc = QLabel("Kelola identitas karyawan aktif. ID yang sudah terbit tidak dapat diganti atau digunakan ulang.", objectName="pageDesc")
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        body = QHBoxLayout()
+        left = QVBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Cari nama, email, jabatan, atau ID karyawan...")
+        self.search.textChanged.connect(self.refresh_table)
+        left.addWidget(self.search)
+        self.table = _make_table([
+            ("nama", "Nama", 170), ("jabatan", "Jabatan", 105),
+            ("id", "ID Karyawan", 145), ("status", "Status", 75),
+        ], sortable=True)
+        self.table.itemSelectionChanged.connect(self.select_employee)
+        left.addWidget(self.table, stretch=1)
+        body.addLayout(left, stretch=3)
+
+        right = QVBoxLayout()
+        self.lbl_name = QLabel("Pilih karyawan")
+        self.lbl_name.setWordWrap(True)
+        self.lbl_name.setAlignment(Qt.AlignCenter)
+        right.addWidget(self.lbl_name)
+        self.lbl_qr = QLabel("QR Code akan tampil di sini")
+        self.lbl_qr.setAlignment(Qt.AlignCenter)
+        self.lbl_qr.setMinimumSize(250, 250)
+        self.lbl_qr.setStyleSheet("background:#F3F6F8; border:1px solid #E3E8EE; border-radius:8px; color:#627D98;")
+        right.addWidget(self.lbl_qr, stretch=1)
+        self.lbl_id = QLabel("ID: —")
+        self.lbl_id.setAlignment(Qt.AlignCenter)
+        self.lbl_id.setWordWrap(True)
+        right.addWidget(self.lbl_id)
+        self.btn_create = _make_btn("Buat ID untuk Karyawan", self.create_id, role="navy")
+        right.addWidget(self.btn_create)
+        self.btn_save = _make_btn("Simpan QR sebagai PNG", self.save_png)
+        right.addWidget(self.btn_save)
+        self.btn_print = _make_btn("Cetak QR", self.print_qr, role="navy")
+        right.addWidget(self.btn_print)
+        body.addLayout(right, stretch=2)
+        root.addLayout(body, stretch=1)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        footer.addWidget(_make_btn("Tutup", self.accept, role="navy"))
+        root.addLayout(footer)
+        self.refresh_table()
+        self._update_actions()
+
+    def refresh_table(self) -> None:
+        try:
+            self.employees = self.be.employees()
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal memuat karyawan", str(exc))
+            return
+        query = self.search.text().strip().casefold()
+        self.table.setRowCount(0)
+        for uid, emp in sorted(self.employees.items(), key=lambda x: str(x[1].get("name") or "").casefold()):
+            if emp.get("status") != "active":
+                continue
+            hay = " ".join(str(emp.get(k) or "") for k in ("name", "email", "position", "employeeId")).casefold()
+            if query and query not in hay:
+                continue
+            _set_row(self.table, self.table.rowCount(), [
+                emp.get("name", ""), emp.get("position", "—"), emp.get("employeeId", "(belum ada)"), "Aktif"
+            ], row_id=uid)
+        if self.selected_uid and self.selected_uid in self.employees:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                if item and item.data(Qt.UserRole) == self.selected_uid:
+                    self.table.selectRow(row)
+                    return
+        self.selected_uid = None
+        self.qr_image = None
+        self.lbl_name.setText("Pilih karyawan")
+        self.lbl_id.setText("ID: —")
+        self.lbl_qr.setPixmap(QPixmap())
+        self.lbl_qr.setText("QR Code akan tampil di sini")
+        self._update_actions()
+
+    def select_employee(self) -> None:
+        uid = _selected_id(self.table)
+        if not uid or uid not in self.employees:
+            return
+        self.selected_uid = uid
+        emp = self.employees[uid]
+        self.lbl_name.setText(f"{emp.get('name') or 'Karyawan'}\n{emp.get('position') or 'Jabatan belum diisi'}")
+        employee_id = str(emp.get("employeeId") or "").strip()
+        self.lbl_id.setText(f"ID: {employee_id or 'Belum dibuat'}")
+        self.qr_image = None
+        self.lbl_qr.setPixmap(QPixmap())
+        if employee_id:
+            try:
+                import io, qrcode
+                qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
+                qr.add_data(employee_id)
+                qr.make(fit=True)
+                buf = io.BytesIO()
+                qr.make_image(fill_color="black", back_color="white").save(buf, format="PNG")
+                self.qr_image = QImage.fromData(buf.getvalue())
+                pix = QPixmap.fromImage(self.qr_image)
+                self.lbl_qr.setText("")
+                self.lbl_qr.setPixmap(pix.scaled(260, 260, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            except Exception as exc:
+                self.lbl_qr.setText(f"QR tidak dapat dibuat: {exc}")
+        else:
+            self.lbl_qr.setText("ID belum dibuat untuk karyawan ini")
+        self._update_actions()
+
+    def _update_actions(self) -> None:
+        emp = self.employees.get(self.selected_uid, {}) if self.selected_uid else {}
+        has_id = bool(str(emp.get("employeeId") or "").strip())
+        self.btn_create.setEnabled(bool(emp) and not has_id)
+        self.btn_save.setEnabled(has_id and self.qr_image is not None)
+        self.btn_print.setEnabled(has_id and self.qr_image is not None)
+
+    def create_id(self) -> None:
+        if not self.selected_uid:
+            return
+        emp = self.employees.get(self.selected_uid, {})
+        if emp.get("employeeId"):
+            QMessageBox.information(self, "ID sudah tersedia", f"Karyawan ini sudah memiliki ID {emp['employeeId']}. ID tidak akan diganti.")
+            return
+        if QMessageBox.question(self, "Buat ID Karyawan", f"Buat ID permanen untuk {emp.get('name') or 'karyawan ini'}?") != QMessageBox.Yes:
+            return
+        try:
+            employee_id = self.be.create_employee_id(self.selected_uid)
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal membuat ID", str(exc))
+            return
+        QMessageBox.information(self, "ID berhasil dibuat", f"ID karyawan: {employee_id}\n\nID tersimpan di Firebase dan tidak dapat digunakan ulang.")
+        if callable(self.on_changed):
+            self.on_changed()
+        self.refresh_table()
+        self.select_employee()
+
+    def save_png(self) -> None:
+        if self.qr_image is None or not self.selected_uid:
+            return
+        emp = self.employees.get(self.selected_uid, {})
+        safe = "".join(c for c in str(emp.get("name") or "Karyawan") if c.isalnum() or c in " -_").strip() or "Karyawan"
+        path, _ = QFileDialog.getSaveFileName(self, "Simpan QR Karyawan", f"QR-{safe}.png", "PNG Image (*.png)")
+        if path:
+            if not path.lower().endswith(".png"):
+                path += ".png"
+            if not self.qr_image.save(path, "PNG"):
+                QMessageBox.critical(self, "Gagal menyimpan", "File QR tidak berhasil disimpan.")
+
+    def print_qr(self) -> None:
+        if self.qr_image is None or not self.selected_uid:
+            return
+        emp = self.employees.get(self.selected_uid, {})
+        printer = QPrinter(QPrinter.HighResolution)
+        dialog = QPrintDialog(printer, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        painter = QPainter(printer)
+        if not painter.isActive():
+            QMessageBox.critical(self, "Cetak QR", "Printer tidak dapat digunakan.")
+            return
+        rect = printer.pageRect(QPrinter.DevicePixel)
+        side = min(rect.width() * 0.62, rect.height() * 0.62)
+        x = rect.x() + (rect.width() - side) / 2
+        y = rect.y() + rect.height() * 0.12
+        painter.drawImage(int(x), int(y), self.qr_image.scaled(int(side), int(side), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        painter.drawText(int(rect.x()), int(y + side + 35), int(rect.width()), 60, Qt.AlignHCenter,
+                         f"{emp.get('name') or 'Karyawan'}\n{emp.get('employeeId') or ''}")
+        painter.end()
+
+
 class PhotoDialog(QDialog):
     def __init__(self, image_bytes: bytes, title: str, parent=None) -> None:
         super().__init__(parent)
@@ -517,6 +704,7 @@ class EmployeeDetailDialog(QDialog):
             ("Posisi pekerjaan", "_jobSection"),
             ("Jadwal interview", "_interviewAt"),
             ("Catatan / lokasi interview", "interviewNote"),
+            ("Konfirmasi kehadiran interview", "interviewResponse"),
             ("Status karyawan", "status"),
             ("ID Karyawan", "employeeId"),
             ("Jam kerja", "workRange"),
@@ -558,7 +746,10 @@ class EmployeeDetailDialog(QDialog):
             btn_row.addWidget(_make_btn("Terima & jadwalkan wawancara", self._schedule_interview))
             btn_row.addWidget(_make_btn("Tolak & hapus data", self._reject_applicant, role="red"))
         elif status == "invited":
-            btn_row.addWidget(_make_btn("Buka pendaftaran wajah", self._open_face_enrollment))
+            if emp.get("interviewResponse") == "cannot_attend":
+                btn_row.addWidget(_make_btn("Jadwalkan ulang interview", self._schedule_interview))
+            if emp.get("interviewResponse") == "attending":
+                btn_row.addWidget(_make_btn("Buka pendaftaran wajah", self._open_face_enrollment))
             btn_row.addWidget(_make_btn("Kirim via WhatsApp", self._send_whatsapp, role="navy"))
         elif status == "face_ready":
             btn_row.addWidget(_make_btn("Tetapkan pekerjaan & aktifkan", self._activate_applicant, role="navy"))
@@ -624,8 +815,8 @@ class EmployeeDetailDialog(QDialog):
         answer = QMessageBox.question(
             self, "Tolak pendaftaran",
             "Pendaftaran akan ditolak. Foto KTP dan foto wajah terkait di Supabase akan dihapus, "
-            "data personal pendaftar di Firestore dihapus, dan hanya tombstone tanpa data personal "
-            "disimpan selama 30 hari. Lanjutkan?",
+            "seluruh data pendaftaran di Firestore dihapus tanpa menyimpan salinan data pribadi. "
+            "Pelamar dapat mendaftar kembali menggunakan akun yang sama. Lanjutkan?",
         )
         if answer != QMessageBox.Yes:
             return
@@ -1117,6 +1308,10 @@ class HadirankuHRApp(QMainWindow):
         if page is not None:
             self.nb.setCurrentWidget(page)
 
+    def open_employee_id_qr(self) -> None:
+        dlg = EmployeeIdQrDialog(self.be, on_changed=self.reload_all, parent=self)
+        dlg.exec()
+
     def _build_menu_bar(self) -> None:
         menubar = self.menuBar()
 
@@ -1156,6 +1351,10 @@ class HadirankuHRApp(QMainWindow):
         act_emp_tab = QAction("Kelola Karyawan", self)
         act_emp_tab.triggered.connect(lambda: self._open_tab("Karyawan"))
         m_emp.addAction(act_emp_tab)
+
+        act_id_qr = QAction("ID & QR Karyawan...", self)
+        act_id_qr.triggered.connect(self.open_employee_id_qr)
+        m_emp.addAction(act_id_qr)
 
         act_perm = QAction("Daftar Karyawan Tetap...", self)
         act_perm.triggered.connect(self.open_permanent_employees)

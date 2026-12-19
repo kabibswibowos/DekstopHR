@@ -89,6 +89,21 @@ class Backend:
             raise ValueError("Data pendaftar tidak ditemukan atau sudah berubah.")
         return ref, (snap.to_dict() or {})
 
+    def _server_now(self):
+        """Read a Firestore server timestamp so desktop clock changes cannot open face enrollment early."""
+        import uuid
+        probe = self.db.collection("_server_clock_probes").document(uuid.uuid4().hex)
+        probe.set({"at": self._fs.SERVER_TIMESTAMP})
+        try:
+            snap = probe.get()
+            value = snap.get("at") if hasattr(snap, "get") else (snap.to_dict() or {}).get("at")
+            instant = _as_utc_datetime(value)
+            if instant is None:
+                raise RuntimeError("Waktu server Firebase tidak dapat dibaca.")
+            return instant
+        finally:
+            probe.delete()
+
     def create_employee_id(self, uid):
         """Reserve a never-reused BR + first two job-title letters + six digits ID atomically."""
         import secrets
@@ -140,10 +155,12 @@ class Backend:
         from logic import validate_interview_schedule
         scheduled_at = validate_interview_schedule(interview_at, interview_note)
         ref, data = self._employee_ref_and_data(uid)
-        if data.get("status") != "pending":
-            raise ValueError("Pendaftar hanya dapat diterima jika statusnya pending.")
+        if not (data.get("status") == "pending" or
+                (data.get("status") == "invited" and data.get("interviewResponse") == "cannot_attend")):
+            raise ValueError("Pendaftar harus pending atau meminta penjadwalan ulang.")
         ref.update({"status": "invited", "interviewAt": scheduled_at,
-                    "interviewNote": str(interview_note).strip()})
+                    "interviewNote": str(interview_note).strip(), "interviewResponse": "pending",
+                    "faceEnrollmentUntil": self._fs.DELETE_FIELD})
         return scheduled_at
 
     def reject_applicant(self, uid, now=None):
@@ -170,29 +187,23 @@ class Backend:
         except Exception as exc:
             raise RuntimeError(f"Gagal menghapus foto pendaftaran dari Supabase; data pendaftar belum ditolak: {exc}") from exc
 
-        tombstone_ref = self.db.collection("registration_rejections").document(uid)
-        tombstone = {
-            "status": "rejected",
-            "rejectedAt": instant,
-            "expiresAt": instant + dt.timedelta(days=REJECTION_RETENTION_DAYS),
-        }
         try:
-            batch = self.db.batch()
-            batch.set(tombstone_ref, tombstone)
-            batch.delete(ref)
-            batch.commit()
+            ref.delete()
         except Exception as exc:
-            raise RuntimeError(f"Foto sudah dihapus, tetapi gagal menyimpan penolakan dan menghapus data pendaftar di Firestore: {exc}") from exc
-        return tombstone
+            raise RuntimeError(f"Foto sudah dihapus, tetapi gagal menghapus data pendaftar di Firestore: {exc}") from exc
+        return {"status": "rejected", "deleted": True}
 
     def open_face_enrollment(self, uid, now=None):
         """Open a two-hour face-registration window for an invited applicant without a face."""
         ref, data = self._employee_ref_and_data(uid)
-        if data.get("status") != "invited":
-            raise ValueError("Pendaftaran wajah hanya dapat dibuka untuk pendaftar berstatus invited.")
+        if data.get("status") != "invited" or data.get("interviewResponse") != "attending":
+            raise ValueError("Pendaftar harus mengonfirmasi hadir sebelum pendaftaran wajah dibuka.")
+        scheduled = _as_utc_datetime(data.get("interviewAt"))
+        instant = _as_utc_datetime(now or dt.datetime.now(dt.timezone.utc))
+        if scheduled is None or instant is None or scheduled > instant:
+            raise ValueError("Pendaftaran wajah hanya dapat dibuka saat jadwal interview tiba.")
         if any(data.get(k) for k in ("faceEmbedding", "masterPhoto", "faceRegisteredAt")):
             raise ValueError("Pendaftar sudah memiliki data wajah.")
-        instant = _as_utc_datetime(now or dt.datetime.now(dt.timezone.utc))
         if instant is None:
             raise ValueError("Waktu pembukaan pendaftaran wajah tidak valid.")
         until = instant + dt.timedelta(hours=FACE_ENROLLMENT_HOURS)

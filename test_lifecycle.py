@@ -129,18 +129,15 @@ def test_interview_validation_requires_future_time_and_note():
     assert validate_interview_schedule(now + dt.timedelta(days=1), "Kantor", now=now).tzinfo == dt.timezone.utc
 
 
-def test_rejection_deletes_storage_and_only_writes_minimal_tombstone_atomically():
+def test_rejection_deletes_storage_and_all_registration_data():
     instant = dt.datetime(2026, 12, 18, 1, 2, tzinfo=dt.timezone.utc)
     be = backend_with({"app-1": {"status": "pending", "name": "Sensitive", "ktpPhoto": "ktp/a.jpg", "masterPhoto": "master/a.png"}})
-    tombstone = be.reject_applicant("app-1", now=instant)
+    result = be.reject_applicant("app-1", now=instant)
 
     assert be.deleted_paths == ["ktp/a.jpg", "master/a.png", "master/app-1.jpg"]
     assert "app-1" not in be.db.data["employees"]
-    assert set(tombstone) == {"status", "rejectedAt", "expiresAt"}
-    assert tombstone["status"] == "rejected"
-    assert tombstone["rejectedAt"] == instant
-    assert tombstone["expiresAt"] == instant + dt.timedelta(days=REJECTION_RETENTION_DAYS)
-    assert be.db.data["registration_rejections"]["app-1"] == tombstone
+    assert result == {"status": "rejected", "deleted": True}
+    assert "app-1" not in be.db.data.get("registration_rejections", {})
 
 
 def test_rejection_is_pending_only_and_storage_error_prevents_firestore_delete():
@@ -159,7 +156,7 @@ def test_rejection_is_pending_only_and_storage_error_prevents_firestore_delete()
     assert "pending" not in be.db.data.get("registration_rejections", {})
 
 
-def test_cleanup_deletes_expired_but_not_younger_tombstones():
+def test_cleanup_legacy_tombstones_deletes_expired_but_not_younger_tombstones():
     now = dt.datetime(2026, 12, 18, tzinfo=dt.timezone.utc)
     be = backend_with()
     tombs = be.db.collection("registration_rejections")
@@ -174,12 +171,20 @@ def test_cleanup_deletes_expired_but_not_younger_tombstones():
 
 def test_face_enrollment_gate_is_two_hours_and_invited_only_without_existing_face():
     now = dt.datetime(2026, 12, 18, tzinfo=dt.timezone.utc)
-    be = backend_with({"invite": {"status": "invited"}, "pending": {"status": "pending"}})
+    be = backend_with({"invite": {"status": "invited", "interviewResponse": "attending", "interviewAt": now}, "pending": {"status": "pending"}})
     until = be.open_face_enrollment("invite", now=now)
     assert until == now + dt.timedelta(hours=FACE_ENROLLMENT_HOURS)
     assert be.db.data["employees"]["invite"]["faceEnrollmentUntil"] == until
-    with pytest.raises(ValueError, match="invited"):
+    with pytest.raises(ValueError, match="mengonfirmasi"):
         be.open_face_enrollment("pending", now=now)
+    be.db.data["employees"]["invite"]["interviewResponse"] = "cannot_attend"
+    with pytest.raises(ValueError, match="mengonfirmasi"):
+        be.open_face_enrollment("invite", now=now)
+    be.db.data["employees"]["invite"]["interviewResponse"] = "attending"
+    be.db.data["employees"]["invite"]["interviewAt"] = now + dt.timedelta(minutes=5)
+    with pytest.raises(ValueError, match="jadwal interview"):
+        be.open_face_enrollment("invite", now=now)
+    be.db.data["employees"]["invite"]["interviewAt"] = now
     be.db.data["employees"]["invite"]["faceEmbedding"] = [0.1, 0.2]
     with pytest.raises(ValueError, match="sudah memiliki"):
         be.open_face_enrollment("invite", now=now)
