@@ -147,6 +147,38 @@ class Backend:
             raise ValueError("Status pendaftar hanya boleh diubah melalui tindakan alur rekrutmen.")
         ref.update(fields)
 
+    def save_employee_profile(self, uid, manager_uid="", is_coordinator=False, **fields):
+        """Validate HR team assignment and save the employee profile in one Firestore update."""
+        ref, data = self._employee_ref_and_data(uid)
+        if data.get("status") in ("pending", "invited", "face_ready") and fields.get("status", data.get("status")) != data.get("status"):
+            raise ValueError("Status pendaftar hanya boleh diubah melalui tindakan alur rekrutmen.")
+        manager_uid = str(manager_uid or "").strip()
+        if manager_uid == uid:
+            raise ValueError("Karyawan tidak dapat menjadi Mandor bagi dirinya sendiri.")
+        if is_coordinator and manager_uid:
+            raise ValueError("Akun koordinator tidak boleh sekaligus ditugaskan sebagai anak buah.")
+        if manager_uid:
+            manager = self.db.collection("employees").document(manager_uid).get()
+            if not manager.exists or manager.get("status") != "active" or manager.get("isCoordinator") is not True:
+                raise ValueError("Pilih Mandor aktif yang sudah ditetapkan HR.")
+        children = list(self.db.collection("employees").where("managerUid", "==", uid).limit(1).stream())
+        if children and (not is_coordinator or fields.get("status", data.get("status")) != "active"):
+            raise ValueError("Mandor ini masih memiliki anak buah. Pindahkan anak buah ke Mandor lain sebelum menonaktifkan atau mencabut perannya.")
+        old_manager = str(data.get("managerUid") or "")
+        old_role = bool(data.get("isCoordinator", False))
+        fields.update({"managerUid": manager_uid or self._fs.DELETE_FIELD,
+                       "isCoordinator": bool(is_coordinator),
+                       "teamAssignmentUpdatedAt": self._fs.SERVER_TIMESTAMP})
+        batch = self.db.batch()
+        batch.update(ref, fields)
+        if old_manager != manager_uid or old_role != bool(is_coordinator):
+            event_ref = self.db.collection("team_assignment_history").document()
+            batch.set(event_ref, {"employeeUid": uid, "oldManagerUid": old_manager or None,
+                                  "newManagerUid": manager_uid or None, "oldIsCoordinator": old_role,
+                                  "newIsCoordinator": bool(is_coordinator),
+                                  "changedAt": self._fs.SERVER_TIMESTAMP})
+        batch.commit()
+
     def delete_employee(self, uid):
         self.db.collection("employees").document(uid).delete()
 
@@ -292,6 +324,10 @@ class Backend:
         ref = self.db.collection("absences").document(request_id)
         ref.update({"status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP})
         self._finish_permission_lock(ref.get().to_dict() or {}, request_id, status)
+
+    def team_verifications(self, date):
+        docs = self.db.collection("team_verifications").where("date", "==", date).stream()
+        return {d.get("employeeUid"): d.to_dict() for d in docs if d.get("employeeUid")}
 
     def overtime_requests(self, limit=500):
         q = self.db.collection("overtimes").order_by("startAt", direction=self._fs.Query.DESCENDING).limit(limit)
