@@ -272,13 +272,26 @@ class Backend:
             data = snap.to_dict() or {}
             fields["allowedTime"] = data.get("requestedTime", "08:31")
         ref.update(fields)
+        data = ref.get().to_dict() or {}
+        self._finish_permission_lock(data, request_id, status)
+
+    def _finish_permission_lock(self, data, request_id, status):
+        uid = str(data.get("uid") or "")
+        date = str(data.get("date") or data.get("startDate") or "")
+        if not uid or not date:
+            return
+        lock = self.db.collection("permission_request_locks").document(f"{uid}_{date.replace('-', '')}")
+        snap = lock.get()
+        if snap.exists and snap.get("requestId") == request_id:
+            lock.update({"status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP,
+                         "updatedAt": self._fs.SERVER_TIMESTAMP})
 
     def update_absence_status(self, request_id, status):
         if status not in ("approved", "rejected"):
             raise ValueError("Status pengajuan tidak valid.")
-        self.db.collection("absences").document(request_id).update({
-            "status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP
-        })
+        ref = self.db.collection("absences").document(request_id)
+        ref.update({"status": status, "reviewedAt": self._fs.SERVER_TIMESTAMP})
+        self._finish_permission_lock(ref.get().to_dict() or {}, request_id, status)
 
     def overtime_requests(self, limit=500):
         q = self.db.collection("overtimes").order_by("startAt", direction=self._fs.Query.DESCENDING).limit(limit)

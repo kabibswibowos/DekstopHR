@@ -8,7 +8,7 @@ import webbrowser
 from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt, QTimer, QDate, QTime
-from PySide6.QtGui import QAction, QCursor, QKeySequence, QPixmap, QImage, QPainter
+from PySide6.QtGui import QAction, QCursor, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -34,7 +34,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 
 import config
 from backend import Backend, SetupError
@@ -449,192 +448,6 @@ class DashboardDetailDialog(QDialog):
         footer.addStretch()
         footer.addWidget(_make_btn("Tutup", self.accept, role="navy"))
         root.addLayout(footer)
-
-class EmployeeIdQrDialog(QDialog):
-    """Kelola ID dan QR untuk karyawan aktif, termasuk karyawan lama."""
-    def __init__(self, backend: Backend, on_changed=None, parent=None) -> None:
-        super().__init__(parent)
-        self.be = backend
-        self.on_changed = on_changed
-        self.employees: dict[str, dict] = {}
-        self.selected_uid: str | None = None
-        self.qr_image: QImage | None = None
-        self.setWindowTitle("ID & QR Karyawan")
-        self.resize(900, 570)
-        self.setMinimumSize(760, 480)
-        self.setStyleSheet(STYLESHEET)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(9)
-        root.addWidget(QLabel("ID & QR Karyawan", objectName="pageTitle"))
-        desc = QLabel("Kelola identitas karyawan aktif. ID yang sudah terbit tidak dapat diganti atau digunakan ulang.", objectName="pageDesc")
-        desc.setWordWrap(True)
-        root.addWidget(desc)
-
-        body = QHBoxLayout()
-        left = QVBoxLayout()
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Cari nama, email, jabatan, atau ID karyawan...")
-        self.search.textChanged.connect(self.refresh_table)
-        left.addWidget(self.search)
-        self.table = _make_table([
-            ("nama", "Nama", 170), ("jabatan", "Jabatan", 105),
-            ("id", "ID Karyawan", 145), ("status", "Status", 75),
-        ], sortable=True)
-        self.table.itemSelectionChanged.connect(self.select_employee)
-        left.addWidget(self.table, stretch=1)
-        body.addLayout(left, stretch=3)
-
-        right = QVBoxLayout()
-        self.lbl_name = QLabel("Pilih karyawan")
-        self.lbl_name.setWordWrap(True)
-        self.lbl_name.setAlignment(Qt.AlignCenter)
-        right.addWidget(self.lbl_name)
-        self.lbl_qr = QLabel("QR Code akan tampil di sini")
-        self.lbl_qr.setAlignment(Qt.AlignCenter)
-        self.lbl_qr.setMinimumSize(250, 250)
-        self.lbl_qr.setStyleSheet("background:#F3F6F8; border:1px solid #E3E8EE; border-radius:8px; color:#627D98;")
-        right.addWidget(self.lbl_qr, stretch=1)
-        self.lbl_id = QLabel("ID: —")
-        self.lbl_id.setAlignment(Qt.AlignCenter)
-        self.lbl_id.setWordWrap(True)
-        right.addWidget(self.lbl_id)
-        self.btn_create = _make_btn("Buat ID untuk Karyawan", self.create_id, role="navy")
-        right.addWidget(self.btn_create)
-        self.btn_save = _make_btn("Simpan QR sebagai PNG", self.save_png)
-        right.addWidget(self.btn_save)
-        self.btn_print = _make_btn("Cetak QR", self.print_qr, role="navy")
-        right.addWidget(self.btn_print)
-        body.addLayout(right, stretch=2)
-        root.addLayout(body, stretch=1)
-        footer = QHBoxLayout()
-        footer.addStretch()
-        footer.addWidget(_make_btn("Tutup", self.accept, role="navy"))
-        root.addLayout(footer)
-        self.refresh_table()
-        self._update_actions()
-
-    def refresh_table(self) -> None:
-        try:
-            self.employees = self.be.employees()
-        except Exception as exc:
-            QMessageBox.critical(self, "Gagal memuat karyawan", str(exc))
-            return
-        query = self.search.text().strip().casefold()
-        self.table.setRowCount(0)
-        for uid, emp in sorted(self.employees.items(), key=lambda x: str(x[1].get("name") or "").casefold()):
-            if emp.get("status") != "active":
-                continue
-            hay = " ".join(str(emp.get(k) or "") for k in ("name", "email", "position", "employeeId")).casefold()
-            if query and query not in hay:
-                continue
-            _set_row(self.table, self.table.rowCount(), [
-                emp.get("name", ""), emp.get("position", "—"), emp.get("employeeId", "(belum ada)"), "Aktif"
-            ], row_id=uid)
-        if self.selected_uid and self.selected_uid in self.employees:
-            for row in range(self.table.rowCount()):
-                item = self.table.item(row, 0)
-                if item and item.data(Qt.UserRole) == self.selected_uid:
-                    self.table.selectRow(row)
-                    return
-        self.selected_uid = None
-        self.qr_image = None
-        self.lbl_name.setText("Pilih karyawan")
-        self.lbl_id.setText("ID: —")
-        self.lbl_qr.setPixmap(QPixmap())
-        self.lbl_qr.setText("QR Code akan tampil di sini")
-        self._update_actions()
-
-    def select_employee(self) -> None:
-        uid = _selected_id(self.table)
-        if not uid or uid not in self.employees:
-            return
-        self.selected_uid = uid
-        emp = self.employees[uid]
-        self.lbl_name.setText(f"{emp.get('name') or 'Karyawan'}\n{emp.get('position') or 'Jabatan belum diisi'}")
-        employee_id = str(emp.get("employeeId") or "").strip()
-        self.lbl_id.setText(f"ID: {employee_id or 'Belum dibuat'}")
-        self.qr_image = None
-        self.lbl_qr.setPixmap(QPixmap())
-        if employee_id:
-            try:
-                import io, qrcode
-                qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
-                qr.add_data(employee_id)
-                qr.make(fit=True)
-                buf = io.BytesIO()
-                qr.make_image(fill_color="black", back_color="white").save(buf, format="PNG")
-                self.qr_image = QImage.fromData(buf.getvalue())
-                pix = QPixmap.fromImage(self.qr_image)
-                self.lbl_qr.setText("")
-                self.lbl_qr.setPixmap(pix.scaled(260, 260, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            except Exception as exc:
-                self.lbl_qr.setText(f"QR tidak dapat dibuat: {exc}")
-        else:
-            self.lbl_qr.setText("ID belum dibuat untuk karyawan ini")
-        self._update_actions()
-
-    def _update_actions(self) -> None:
-        emp = self.employees.get(self.selected_uid, {}) if self.selected_uid else {}
-        has_id = bool(str(emp.get("employeeId") or "").strip())
-        self.btn_create.setEnabled(bool(emp) and not has_id)
-        self.btn_save.setEnabled(has_id and self.qr_image is not None)
-        self.btn_print.setEnabled(has_id and self.qr_image is not None)
-
-    def create_id(self) -> None:
-        if not self.selected_uid:
-            return
-        emp = self.employees.get(self.selected_uid, {})
-        if emp.get("employeeId"):
-            QMessageBox.information(self, "ID sudah tersedia", f"Karyawan ini sudah memiliki ID {emp['employeeId']}. ID tidak akan diganti.")
-            return
-        if QMessageBox.question(self, "Buat ID Karyawan", f"Buat ID permanen untuk {emp.get('name') or 'karyawan ini'}?") != QMessageBox.Yes:
-            return
-        try:
-            employee_id = self.be.create_employee_id(self.selected_uid)
-        except Exception as exc:
-            QMessageBox.critical(self, "Gagal membuat ID", str(exc))
-            return
-        QMessageBox.information(self, "ID berhasil dibuat", f"ID karyawan: {employee_id}\n\nID tersimpan di Firebase dan tidak dapat digunakan ulang.")
-        if callable(self.on_changed):
-            self.on_changed()
-        self.refresh_table()
-        self.select_employee()
-
-    def save_png(self) -> None:
-        if self.qr_image is None or not self.selected_uid:
-            return
-        emp = self.employees.get(self.selected_uid, {})
-        safe = "".join(c for c in str(emp.get("name") or "Karyawan") if c.isalnum() or c in " -_").strip() or "Karyawan"
-        path, _ = QFileDialog.getSaveFileName(self, "Simpan QR Karyawan", f"QR-{safe}.png", "PNG Image (*.png)")
-        if path:
-            if not path.lower().endswith(".png"):
-                path += ".png"
-            if not self.qr_image.save(path, "PNG"):
-                QMessageBox.critical(self, "Gagal menyimpan", "File QR tidak berhasil disimpan.")
-
-    def print_qr(self) -> None:
-        if self.qr_image is None or not self.selected_uid:
-            return
-        emp = self.employees.get(self.selected_uid, {})
-        printer = QPrinter(QPrinter.HighResolution)
-        dialog = QPrintDialog(printer, self)
-        if dialog.exec() != QDialog.Accepted:
-            return
-        painter = QPainter(printer)
-        if not painter.isActive():
-            QMessageBox.critical(self, "Cetak QR", "Printer tidak dapat digunakan.")
-            return
-        rect = printer.pageRect(QPrinter.DevicePixel)
-        side = min(rect.width() * 0.62, rect.height() * 0.62)
-        x = rect.x() + (rect.width() - side) / 2
-        y = rect.y() + rect.height() * 0.12
-        painter.drawImage(int(x), int(y), self.qr_image.scaled(int(side), int(side), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        painter.drawText(int(rect.x()), int(y + side + 35), int(rect.width()), 60, Qt.AlignHCenter,
-                         f"{emp.get('name') or 'Karyawan'}\n{emp.get('employeeId') or ''}")
-        painter.end()
-
 
 class PhotoDialog(QDialog):
     def __init__(self, image_bytes: bytes, title: str, parent=None) -> None:
@@ -1230,6 +1043,7 @@ class HadirankuHRApp(QMainWindow):
         self.records: dict = {}
         self.absence_rows: dict = {}
         self.late_permission_rows: dict = {}
+        self.pending_permission_rows: dict = {}
         self.overtime_rows: dict = {}
         self._overtime_seen: dict = {}
         self._overtime_poll_initialized = False
@@ -1266,6 +1080,9 @@ class HadirankuHRApp(QMainWindow):
         self.rejection_cleanup_timer = QTimer(self)
         self.rejection_cleanup_timer.timeout.connect(self._cleanup_rejections_periodic)
         self.rejection_cleanup_timer.start(60 * 60 * 1000)
+        self.approval_timer = QTimer(self)
+        self.approval_timer.timeout.connect(self.refresh_permission_badges)
+        self.approval_timer.start(15000)
 
         self.reload_all()
 
@@ -1308,10 +1125,6 @@ class HadirankuHRApp(QMainWindow):
         if page is not None:
             self.nb.setCurrentWidget(page)
 
-    def open_employee_id_qr(self) -> None:
-        dlg = EmployeeIdQrDialog(self.be, on_changed=self.reload_all, parent=self)
-        dlg.exec()
-
     def _build_menu_bar(self) -> None:
         menubar = self.menuBar()
 
@@ -1340,6 +1153,7 @@ class HadirankuHRApp(QMainWindow):
             ("Riwayat Absensi", "Absensi"),
             ("Tidak Masuk && Cuti", "Tidak Masuk"),
             ("Izin Terlambat", "Izin Terlambat"),
+            ("Persetujuan Izin", "Persetujuan Izin"),
             ("Lembur", "Lembur"),
         ):
             act = QAction(label, self)
@@ -1351,10 +1165,6 @@ class HadirankuHRApp(QMainWindow):
         act_emp_tab = QAction("Kelola Karyawan", self)
         act_emp_tab.triggered.connect(lambda: self._open_tab("Karyawan"))
         m_emp.addAction(act_emp_tab)
-
-        act_id_qr = QAction("ID & QR Karyawan...", self)
-        act_id_qr.triggered.connect(self.open_employee_id_qr)
-        m_emp.addAction(act_id_qr)
 
         act_perm = QAction("Daftar Karyawan Tetap...", self)
         act_perm.triggered.connect(self.open_permanent_employees)
@@ -1415,8 +1225,8 @@ class HadirankuHRApp(QMainWindow):
 
         self.nb = QTabWidget()
         self.tabs: dict[str, QWidget] = {}
-        # Tab Karyawan ditempatkan paling belakang setelah Lembur
-        for name in ("Ringkasan", "Absensi", "Tidak Masuk", "Izin Terlambat", "Lembur", "Karyawan"):
+        # Pendaftar dan persetujuan izin berada di bagian paling belakang.
+        for name in ("Ringkasan", "Absensi", "Tidak Masuk", "Izin Terlambat", "Lembur", "Karyawan", "Pendaftar", "Persetujuan Izin"):
             page = QWidget()
             p_layout = QVBoxLayout(page)
             p_layout.setContentsMargins(14, 12, 14, 12)
@@ -1433,6 +1243,16 @@ class HadirankuHRApp(QMainWindow):
         self._build_late_permissions()
         self._build_overtimes()
         self._build_employees()
+        self._build_applicants_tab()
+        self._build_permission_approvals()
+        self.nb.currentChanged.connect(self._on_main_tab_changed)
+
+    def _on_main_tab_changed(self, index: int) -> None:
+        page = self.nb.widget(index)
+        if page is self.tabs.get("Pendaftar"):
+            self.refresh_applicants_tab()
+        elif page is self.tabs.get("Persetujuan Izin"):
+            self.load_permission_approvals(silent=True)
 
     def _employee_history_summary(self, uid: str) -> str:
         """Hitung riwayat izin terlambat, ambil cuti, dan tidak masuk (tanpa izin) untuk tahun berjalan."""
@@ -1502,6 +1322,10 @@ class HadirankuHRApp(QMainWindow):
         dlg.exec()
 
     def open_card_detail(self, card_key: str) -> None:
+        if card_key == "Persetujuan izin":
+            self._open_tab("Persetujuan Izin")
+            self.load_permission_approvals()
+            return
         if card_key == "Menunggu persetujuan":
             rows = [
                 [
@@ -1589,7 +1413,7 @@ class HadirankuHRApp(QMainWindow):
         cards_row = QHBoxLayout()
         cards_row.setSpacing(8)
         self.card_vals: dict[str, QLabel] = {}
-        card_order = ("Menunggu persetujuan", "Hadir hari ini", "Tidak masuk hari ini", "Terlambat hari ini")
+        card_order = ("Persetujuan izin", "Hadir hari ini", "Tidak masuk hari ini", "Terlambat hari ini")
 
         for label in card_order:
             card = ClickableCard(lambda _checked=False, k=label: self.open_card_detail(k))
@@ -1601,6 +1425,8 @@ class HadirankuHRApp(QMainWindow):
             c_layout.addWidget(title_lbl)
 
             val_lbl = QLabel("0", objectName="cardValue")
+            if label == "Persetujuan izin":
+                val_lbl.setStyleSheet("color: #0f766e;")
             c_layout.addWidget(val_lbl)
             self.card_vals[label] = val_lbl
 
@@ -1750,16 +1576,164 @@ class HadirankuHRApp(QMainWindow):
         self._late_today_list = late_list
         self._render_overview_table()
 
-        pending = sum(1 for e in self.employees.values() if e.get("status") == "pending")
+        pending_permissions = sum(1 for r in self.pending_permission_rows.values() if r.get("status") == "pending")
         for k, v in (
-            ("Menunggu persetujuan", pending),
+            ("Persetujuan izin", pending_permissions),
             ("Hadir hari ini", hadir),
             ("Tidak masuk hari ini", len(absent_list)),
             ("Terlambat hari ini", telat),
         ):
             self.card_vals[k].setText(str(v))
+        if "Persetujuan izin" in self.card_vals:
+            self.card_vals["Persetujuan izin"].setStyleSheet(
+                "color: #b42318; font-weight: 800;" if pending_permissions else "color: #0f766e; font-weight: 800;"
+            )
 
         self.lbl_missing.setText(("Belum absen: " + ", ".join(missing_names)) if missing_names else "")
+
+    # ------------------------------------------------------------ Pendaftar & persetujuan izin
+    def _build_applicants_tab(self) -> None:
+        layout = self.tabs["Pendaftar"].layout()
+        self._add_heading(layout, "Rekrutmen", "Pendaftar", "Daftar calon karyawan yang masih menjalani proses rekrutmen.")
+        panel, p_layout = _make_panel("Pendaftar dalam proses")
+        bar = QHBoxLayout()
+        bar.addWidget(_make_btn("Muat pendaftar", self.refresh_applicants_tab))
+        bar.addStretch()
+        bar.addWidget(_make_btn("Kelola / proses pendaftar", self.open_pending_applicants))
+        p_layout.addLayout(bar)
+        self.tv_applicants = _make_table([
+            ("nama", "Nama", 190), ("status", "Tahap", 110),
+            ("jabatan", "Jabatan", 150), ("telepon", "Telepon", 140)
+        ], sortable=True)
+        self.tv_applicants.cellDoubleClicked.connect(lambda *_: self.open_pending_applicants())
+        p_layout.addWidget(self.tv_applicants)
+        layout.addWidget(panel, stretch=1)
+
+    def refresh_applicants_tab(self) -> None:
+        if not hasattr(self, "tv_applicants"):
+            return
+        self.tv_applicants.setRowCount(0)
+        rows = [(uid, e) for uid, e in self.employees.items()
+                if e.get("status") in ("pending", "invited", "face_ready")]
+        rows.sort(key=lambda x: str(x[1].get("name", "")).casefold())
+        for uid, e in rows:
+            _set_row(self.tv_applicants, self.tv_applicants.rowCount(), [
+                e.get("name", ""), e.get("status", "pending"),
+                e.get("position") or "—", e.get("phone", "")
+            ], row_id=uid)
+        idx = self.nb.indexOf(self.tabs["Pendaftar"])
+        if idx >= 0:
+            self.nb.setTabText(idx, f"Pendaftar ({len(rows)})")
+
+    def _build_permission_approvals(self) -> None:
+        layout = self.tabs["Persetujuan Izin"].layout()
+        self._add_heading(layout, "Persetujuan HR", "Persetujuan Izin",
+                          "Semua pengajuan izin terlambat, tidak masuk, dan cuti yang menunggu keputusan HR.")
+        panel, p_layout = _make_panel("Daftar pengajuan menunggu persetujuan")
+        bar = QHBoxLayout()
+        bar.addWidget(_make_btn("Muat persetujuan", self.load_permission_approvals))
+        bar.addStretch()
+        bar.addWidget(_make_btn("Tolak", lambda: self.review_permission_approval("rejected"), role="red"))
+        bar.addWidget(_make_btn("Setujui", lambda: self.review_permission_approval("approved")))
+        p_layout.addLayout(bar)
+        self.tv_permission = _make_table([
+            ("tanggal", "Tanggal", 120), ("nama", "Nama karyawan", 175),
+            ("jenis", "Jenis izin", 145), ("alasan", "Alasan / waktu", 330),
+            ("status", "Status", 110)
+        ], sortable=True)
+        p_layout.addWidget(self.tv_permission)
+        layout.addWidget(panel, stretch=1)
+
+    def load_permission_approvals(self, silent: bool = False) -> None:
+        if not hasattr(self, "tv_permission"):
+            return
+        self.tv_permission.setRowCount(0)
+        self.pending_permission_rows = {}
+        for rid, row in self.be.late_permission_requests(500):
+            if str(row.get("status") or "pending").lower() == "pending":
+                self.pending_permission_rows[f"late|{rid}"] = {**row, "_kind": "late", "_rid": rid}
+        for rid, row in self.be.absence_requests(500):
+            if str(row.get("status") or "pending").lower() == "pending":
+                self.pending_permission_rows[f"absence|{rid}"] = {**row, "_kind": "absence", "_rid": rid}
+        ordered = sorted(self.pending_permission_rows.items(), key=lambda x: str(x[1].get("date") or x[1].get("startDate") or ""), reverse=True)
+        for key, row in ordered:
+            kind = row.get("_kind")
+            date_value = row.get("date") or row.get("startDate") or ""
+            date_end = row.get("endDate") or date_value
+            date_label = _fmt_date_id(date_value)
+            if date_end != date_value:
+                date_label += " – " + _fmt_date_id(date_end)
+            if kind == "late":
+                kind_label = "Datang Terlambat"
+                reason = f"{row.get('reason', '')} · diminta {row.get('requestedTime', '—')}"
+            else:
+                kind_label = row.get("category") or "Tidak Masuk"
+                reason = row.get("reason", "")
+            name = row.get("name") or self.employees.get(row.get("uid"), {}).get("name", row.get("uid", ""))
+            _set_row(self.tv_permission, self.tv_permission.rowCount(),
+                     [date_label, name, kind_label, reason, "Menunggu"], row_id=key)
+        idx = self.nb.indexOf(self.tabs["Persetujuan Izin"])
+        if idx >= 0:
+            self.nb.setTabText(idx, f"Persetujuan Izin ({len(self.pending_permission_rows)})")
+        if not silent:
+            self.say(f"{len(self.pending_permission_rows)} pengajuan izin menunggu persetujuan.")
+        if hasattr(self, "card_vals") and "Persetujuan izin" in self.card_vals:
+            count = len(self.pending_permission_rows)
+            self.card_vals["Persetujuan izin"].setText(str(count))
+            self.card_vals["Persetujuan izin"].setStyleSheet(
+                "color: #b42318; font-weight: 800;" if count else "color: #0f766e; font-weight: 800;"
+            )
+
+    def review_permission_approval(self, status: str) -> None:
+        key = _selected_id(self.tv_permission)
+        row = self.pending_permission_rows.get(key or "")
+        if not row:
+            QMessageBox.information(self, "Persetujuan izin", "Pilih pengajuan terlebih dahulu.")
+            return
+        label = "menyetujui" if status == "approved" else "menolak"
+        if QMessageBox.question(self, "Konfirmasi", f"Anda yakin {label} pengajuan {row.get('_kind')} ini?") != QMessageBox.Yes:
+            return
+        try:
+            if row.get("_kind") == "late":
+                self.be.update_late_permission_status(row["_rid"], status)
+            else:
+                self.be.update_absence_status(row["_rid"], status)
+            self.load_permission_approvals(silent=True)
+            self.load_absences()
+            self.load_late_permissions()
+            self.say("Status persetujuan izin berhasil diperbarui.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Persetujuan izin", str(exc))
+
+    def refresh_permission_badges(self) -> None:
+        try:
+            # Polling hanya memperbarui angka. Tabel yang sedang dibuka tidak
+            # di-reset agar pilihan HR tidak hilang saat sedang memeriksa baris.
+            self.employees = self.be.employees()
+            applicant_count = sum(1 for e in self.employees.values()
+                                 if e.get("status") in ("pending", "invited", "face_ready"))
+            applicant_idx = self.nb.indexOf(self.tabs["Pendaftar"])
+            if applicant_idx >= 0:
+                self.nb.setTabText(applicant_idx, f"Pendaftar ({applicant_count})")
+            if self.nb.currentWidget() is not self.tabs["Pendaftar"]:
+                self.refresh_applicants_tab()
+
+            late_rows = self.be.late_permission_requests(500)
+            absence_rows = self.be.absence_requests(500)
+            pending_count = sum(1 for _, r in late_rows + absence_rows
+                                if str(r.get("status") or "pending").lower() == "pending")
+            approval_idx = self.nb.indexOf(self.tabs["Persetujuan Izin"])
+            if approval_idx >= 0:
+                self.nb.setTabText(approval_idx, f"Persetujuan Izin ({pending_count})")
+            if "Persetujuan izin" in self.card_vals:
+                self.card_vals["Persetujuan izin"].setText(str(pending_count))
+                self.card_vals["Persetujuan izin"].setStyleSheet(
+                    "color: #b42318; font-weight: 800;" if pending_count else "color: #0f766e; font-weight: 800;"
+                )
+            if self.nb.currentWidget() is not self.tabs["Persetujuan Izin"]:
+                self.load_permission_approvals(silent=True)
+        except Exception as exc:
+            self.say(f"Indikator persetujuan belum dapat diperbarui: {exc}")
 
     # ------------------------------------------------------------ Karyawan
     def _build_employees(self) -> None:
@@ -2439,6 +2413,8 @@ class HadirankuHRApp(QMainWindow):
             self.employees = self.be.employees()
             self.load_absences()
             self.load_late_permissions()
+            self.refresh_applicants_tab()
+            self.load_permission_approvals(silent=True)
             self.load_overtimes()
             self.refresh_employees()
             self.refresh_overview()

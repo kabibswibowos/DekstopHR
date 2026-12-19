@@ -12,15 +12,11 @@ hidden_imports = [
     "backend",
     "logic",
     "openpyxl",
-    "qrcode",
-    "qrcode.image.pil",
     "PySide6.QtCore",
     "PySide6.QtGui",
     "PySide6.QtWidgets",
-    "PySide6.QtPrintSupport",
 ]
 hidden_imports += collect_submodules("openpyxl")
-hidden_imports += collect_submodules("qrcode")
 
 datas = []
 # Jika ada file json/sertifikat/aset lokal yang ikut dibundel, tambahkan di sini.
