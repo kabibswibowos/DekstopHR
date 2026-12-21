@@ -227,10 +227,13 @@ class Backend:
     def delete_employee(self, uid):
         self.db.collection("employees").document(uid).delete()
 
-    def schedule_interview(self, uid, interview_at, interview_note):
-        """Accept a pending applicant by scheduling an interview; date is a Timestamp."""
+    def schedule_interview(self, uid, interview_at, interview_note, now=None):
+        """Accept a pending applicant by scheduling an interview; date is a Timestamp.
+
+        ``now`` is injectable for deterministic tests; production callers omit it.
+        """
         from logic import validate_interview_schedule
-        scheduled_at = validate_interview_schedule(interview_at, interview_note)
+        scheduled_at = validate_interview_schedule(interview_at, interview_note, now=now)
         ref, data = self._employee_ref_and_data(uid)
         if not (data.get("status") == "pending" or
                 (data.get("status") == "invited" and data.get("interviewResponse") == "cannot_attend")):

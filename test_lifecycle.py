@@ -109,7 +109,7 @@ def test_schedule_interview_accepts_only_pending_and_stores_wib_timestamp():
     now = dt.datetime(2026, 12, 18, 1, 0, tzinfo=dt.timezone.utc)
     scheduled = dt.datetime(2026, 12, 20, 10, 30, tzinfo=WIB)
     be = backend_with({"u1": {"status": "pending", "name": "Applicant"}})
-    returned = be.schedule_interview("u1", scheduled, "Kantor HR / bawa CV")
+    returned = be.schedule_interview("u1", scheduled, "Kantor HR / bawa CV", now=now)
     record = be.db.data["employees"]["u1"]
     assert returned == scheduled.astimezone(dt.timezone.utc)
     assert record["status"] == "invited"
@@ -117,7 +117,7 @@ def test_schedule_interview_accepts_only_pending_and_stores_wib_timestamp():
     assert record["interviewNote"] == "Kantor HR / bawa CV"
 
     with pytest.raises(ValueError, match="pending"):
-        be.schedule_interview("u1", scheduled, "Kantor HR")
+        be.schedule_interview("u1", scheduled, "Kantor HR", now=now)
 
 
 def test_interview_validation_requires_future_time_and_note():
