@@ -22,7 +22,24 @@ class Supa:
                               json={"prefix": prefix, "limit": 100, "offset": offset,
                                     "sortBy": {"column": "name", "order": "asc"}})
             r.raise_for_status()
-            items = r.json()
+            try:
+                items = r.json()
+            except ValueError as exc:
+                content_type = r.headers.get("Content-Type", "tidak diketahui")
+                preview = " ".join((r.text or "").split())[:240]
+                raise RuntimeError(
+                    "Respons Supabase Storage bukan JSON yang valid "
+                    f"(HTTP {r.status_code}, Content-Type: {content_type}). "
+                    f"Cuplikan respons: {preview or '[kosong]'}"
+                ) from exc
+            if not isinstance(items, list):
+                raise RuntimeError(
+                    "Format respons Supabase Storage tidak sesuai: seharusnya daftar file/folder, "
+                    f"tetapi menerima {type(items).__name__}."
+                )
+            for item in items:
+                if not isinstance(item, dict) or not item.get("name"):
+                    raise RuntimeError("Respons Supabase Storage berisi data file/folder yang tidak lengkap.")
             out += [(i["name"], i.get("id") is None) for i in items]
             if len(items) < 100:
                 return out

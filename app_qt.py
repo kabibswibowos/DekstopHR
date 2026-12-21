@@ -1241,7 +1241,11 @@ class HadirankuHRApp(QMainWindow):
         self.approval_timer.timeout.connect(self.refresh_permission_badges)
         self.approval_timer.start(15000)
 
-        self.reload_all()
+        # Tampilkan jendela terlebih dahulu. Pemuatan Firestore dijalankan
+        # setelah event loop aktif agar pengguna tidak melihat proses seolah
+        # aplikasi gagal membuka jendela.
+        self.say("Menghubungkan ke Firebase dan memuat data...")
+        QTimer.singleShot(100, self.reload_all)
 
     def _center_on_screen(self) -> None:
         screen = QApplication.primaryScreen()

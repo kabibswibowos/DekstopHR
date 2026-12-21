@@ -25,21 +25,60 @@ class SetupError(Exception):
     pass
 
 
+def _read_json_object(path, label):
+    """Read a JSON object and report a safe, actionable file-specific error."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            value = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise SetupError(
+            f"Format {label} tidak valid. Periksa file:\n{path}\n"
+            f"Kesalahan pada baris {exc.lineno}, kolom {exc.colno}.\n"
+            "Pastikan file hanya berisi satu objek JSON utuh; jangan menambahkan teks di luar kurung kurawal."
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise SetupError(f"{label} bukan teks UTF-8 yang valid:\n{path}") from exc
+    except OSError as exc:
+        raise SetupError(f"Tidak dapat membaca {label}:\n{path}\n{exc}") from exc
+    if not isinstance(value, dict):
+        raise SetupError(f"Isi {label} harus berupa objek JSON (diawali {{ dan diakhiri }}):\n{path}")
+    return value
+
+
 def load_local():
     p = os.path.join(base_dir(), "hr_local.json")
     if not os.path.exists(p):
         raise SetupError(f"hr_local.json tidak ditemukan di:\n{base_dir()}\n\nSalin hr_local.example.json menjadi hr_local.json lalu isi.")
-    with open(p, encoding="utf-8") as f:
-        cfg = json.load(f)
+    cfg = _read_json_object(p, "hr_local.json")
     sa = cfg.get("service_account", "serviceAccount.json")
+    if not isinstance(sa, str) or not sa.strip():
+        raise SetupError("Kolom service_account di hr_local.json harus berisi nama/lokasi file JSON service account.")
     if not os.path.isabs(sa):
         sa = os.path.join(base_dir(), sa)
     if not os.path.exists(sa):
         raise SetupError(f"File service account tidak ditemukan:\n{sa}")
+    # Validate the credential file here, before Firebase attempts to create a JWT.
+    # Keep the parsed object in memory; never print or expose private_key.
+    service_account_data = _read_json_object(sa, "file Firebase service account")
+    required = ("type", "project_id", "private_key", "client_email", "token_uri")
+    missing = [name for name in required if not service_account_data.get(name)]
+    if missing:
+        raise SetupError(
+            "File Firebase service account tidak lengkap. Kolom yang tidak ada/kosong: "
+            + ", ".join(missing) + f"\nFile: {sa}"
+        )
+    if service_account_data.get("type") != "service_account":
+        raise SetupError(f"File Firebase bukan kredensial service account yang benar:\n{sa}")
+    if service_account_data.get("project_id") != config.FIREBASE_PROJECT_ID:
+        raise SetupError(
+            "Project ID pada file Firebase service account tidak cocok dengan aplikasi.\n"
+            f"Aplikasi: {config.FIREBASE_PROJECT_ID}\n"
+            f"File: {service_account_data.get('project_id')}"
+        )
     key = cfg.get("supabase_secret_key", "")
-    if not key or key.startswith("ISI_"):
+    if not isinstance(key, str) or not key or key.startswith("ISI_"):
         raise SetupError("supabase_secret_key di hr_local.json belum diisi.")
-    cfg["service_account"] = sa
+    cfg["service_account"] = service_account_data
     return cfg
 
 
@@ -60,8 +99,16 @@ class Backend:
         from firebase_admin import credentials, firestore
         self._fs = firestore
         cfg = load_local()
-        firebase_admin.initialize_app(credentials.Certificate(cfg["service_account"]),
-                                      {"projectId": config.FIREBASE_PROJECT_ID})
+        try:
+            firebase_admin.initialize_app(credentials.Certificate(cfg["service_account"]),
+                                          {"projectId": config.FIREBASE_PROJECT_ID})
+        except Exception as exc:
+            # Avoid displaying credential contents while making auth failures diagnosable.
+            raise RuntimeError(
+                "Firebase gagal memuat kredensial. Pastikan file service account berasal "
+                "dari project yang benar dan kuncinya masih aktif. "
+                f"Detail: {type(exc).__name__}: {exc}"
+            ) from exc
         self.db = firestore.client()
         self.supa = Supa(config.SUPABASE_URL, cfg["supabase_secret_key"], config.SUPABASE_BUCKET)
 
@@ -330,8 +377,16 @@ class Backend:
 
     # --- absensi ---
     def attendance(self, date_from, date_to):
-        q = self.db.collection("attendance").where("date", ">=", date_from).where("date", "<=", date_to)
-        rows = [(d.id, d.to_dict()) for d in q.stream()]
+        """Ambil absensi pada rentang tanggal dengan batas waktu jaringan."""
+        from google.cloud.firestore_v1.base_query import FieldFilter
+
+        q = self.db.collection("attendance").where(
+            filter=FieldFilter("date", ">=", date_from)
+        ).where(
+            filter=FieldFilter("date", "<=", date_to)
+        )
+        # Jangan biarkan proses startup menunggu stream Firestore tanpa batas.
+        rows = [(d.id, d.to_dict()) for d in q.stream(timeout=30)]
         return sorted(rows, key=lambda x: (x[1].get("date", ""), x[1].get("name") or ""))
 
     def absence_requests(self, limit=300):
@@ -383,8 +438,20 @@ class Backend:
         New requests may not have startAt yet, so do not order the Firestore
         query by that optional field (which would hide pending requests).
         """
-        docs = list(self.db.collection("overtimes").stream())
-        rows = [(d.id, d.to_dict() or {}) for d in docs]
+        cap = max(1, min(int(limit), 1000))
+        collection = self.db.collection("overtimes")
+        # Ambil batch terbatas dari field waktu yang dipakai versi baru maupun legacy.
+        # Ini menghindari stream seluruh koleksi yang makin membesar setiap bulan.
+        docs_by_id = {}
+        for field in ("createdAt", "startAt", "requestedAt"):
+            try:
+                batch = collection.order_by(field, direction=self._fs.Query.DESCENDING).limit(cap).stream(timeout=30)
+                for doc in batch:
+                    docs_by_id[doc.id] = doc
+            except Exception:
+                # Field legacy mungkin tidak memiliki index/data; batch lain tetap digunakan.
+                continue
+        rows = [(d.id, d.to_dict() or {}) for d in docs_by_id.values()]
         def sort_key(item):
             row = item[1]
             stamp = (_as_utc_datetime(row.get("createdAt")) or
@@ -392,7 +459,7 @@ class Backend:
                      _as_utc_datetime(row.get("requestedAt")))
             return stamp.timestamp() if stamp else 0
         rows.sort(key=sort_key, reverse=True)
-        return rows[:max(1, int(limit))]
+        return rows[:cap]
 
     def confirm_standalone_overtime(self, request_id):
         ref = self.db.collection("overtimes").document(str(request_id))
