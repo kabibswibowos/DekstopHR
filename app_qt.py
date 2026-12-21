@@ -648,6 +648,9 @@ class EmployeeDetailDialog(QDialog):
             ("Jenis kelamin", "gender"),
             ("Alamat", "address"),
             ("Agama", "religion"),
+            ("Pendidikan terakhir", "_education"),
+            ("Riwayat pengalaman kerja", "_workHistory"),
+            ("Persetujuan data lamaran", "_registrationConsent"),
             ("Jabatan perusahaan", "position"),
             ("Posisi pekerjaan", "_jobSection"),
             ("Jadwal interview", "_interviewAt"),
@@ -667,6 +670,25 @@ class EmployeeDetailDialog(QDialog):
                 val = _fmt_date_id(emp.get("birthDate"))
             elif key == "_jobSection":
                 val = _get_job_section(emp) or "—"
+            elif key == "_education":
+                education = emp.get("education") or {}
+                if isinstance(education, dict):
+                    val = " · ".join(str(education.get(k) or "") for k in ("level", "schoolName", "schoolCity", "graduationYear") if education.get(k)) or "—"
+                else:
+                    val = "—"
+            elif key == "_workHistory":
+                work_rows = emp.get("workHistory") or []
+                if isinstance(work_rows, list) and work_rows:
+                    val = "\n\n".join(
+                        f"{i}. {w.get('company') or '—'} | {w.get('position') or '—'}\n"
+                        f"Lama bekerja: {w.get('duration') or '—'} | Tahun keluar: {w.get('exitYear') or '—'}\n"
+                        f"Alasan keluar: {w.get('reason') or '—'}"
+                        for i, w in enumerate(work_rows, 1) if isinstance(w, dict)
+                    ) or "Belum ada pengalaman kerja"
+                else:
+                    val = "Belum ada pengalaman kerja"
+            elif key == "_registrationConsent":
+                val = "Disetujui" if emp.get("registrationConsent") else "Belum tercatat"
             elif key == "_interviewAt":
                 stamp = emp.get("interviewAt")
                 if hasattr(stamp, "to_datetime"):

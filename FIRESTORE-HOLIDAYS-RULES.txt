@@ -1,0 +1,10 @@
+Tambahkan aturan berikut di dalam match /databases/{database}/documents pada firestore.rules:
+
+    // Kalender hari libur nasional/cuti bersama: semua akun login boleh membaca.
+    // Penulisan hanya melalui Desktop HR dengan Firebase Admin SDK.
+    match /holidays/{holidayId} {
+      allow read: if request.auth != null;
+      allow write: if false;
+    }
+
+Jangan menimpa seluruh firestore.rules yang sudah ada. Gabungkan blok ini ke dalam aturan yang sekarang.
