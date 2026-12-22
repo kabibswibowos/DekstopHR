@@ -1342,9 +1342,6 @@ class HadirankuHRApp(QMainWindow):
 
         # Menu Pengaturan (membuka jendela baru)
         m_cfg = menubar.addMenu("&Pengaturan")
-        act_jadwal = QAction("Divisi && Jadwal Kerja...", self)
-        act_jadwal.triggered.connect(self.open_schedule_window)
-        m_cfg.addAction(act_jadwal)
         act_settings = QAction("Pengaturan Kehadiran && Retensi...", self)
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_settings.triggered.connect(self.open_settings_window)
@@ -1484,11 +1481,6 @@ class HadirankuHRApp(QMainWindow):
         )
         self._child_windows.append(dlg)
         dlg.exec()
-
-    def open_schedule_window(self) -> None:
-        from jadwal_hr import JadwalDialog
-        JadwalDialog(self.employees, self.be, self).exec()
-        self.reload_all()
 
     def open_settings_window(self) -> None:
         dlg = SettingsDialog(self)
@@ -1722,7 +1714,7 @@ class HadirankuHRApp(QMainWindow):
             pulang_str = hhmm((r.get("checkOut") or {}).get("ts"))
             present_list.append([emp_name, pos_str, sec_str, masuk_str, pulang_str])
 
-            late = late_minutes(r["checkIn"]["ts"], r["checkIn"].get("scheduleStart") or "08:00")
+            late = late_minutes(r["checkIn"]["ts"], e.get("workStart", "08:00"))
             fl = entry_flags(r["checkIn"], self.office) + entry_flags(r.get("checkOut"), self.office)
             flags_str = ", ".join(fl)
             if late:
@@ -2352,9 +2344,8 @@ class HadirankuHRApp(QMainWindow):
         for rid, r in rows:
             e = self.employees.get(r.get("uid"), {})
             ci, co = r.get("checkIn"), r.get("checkOut")
-            late = late_minutes(ci["ts"], ci.get("scheduleStart") or "08:00") if ci else 0
+            late = late_minutes(ci["ts"], e.get("workStart", "08:00")) if ci else 0
             fl = entry_flags(ci, self.office) + [f"pulang: {x}" for x in entry_flags(co, self.office)]
-            fl += [x for x in ((ci or {}).get("status"), (ci or {}).get("catatan"), (co or {}).get("catatan")) if x and x != "normal"]
             self.records[rid] = r
             _set_row(
                 self.tv_att,
@@ -2759,8 +2750,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setStyleSheet(STYLESHEET)
     try:
-        from backend_appwrite import AppwriteBackend
-        be = AppwriteBackend()
+        be = Backend()
     except SetupError as exc:
         QMessageBox.critical(None, "Konfigurasi belum lengkap", str(exc))
         sys.exit(1)
