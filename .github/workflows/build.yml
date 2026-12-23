@@ -1,5 +1,4 @@
-```yaml
-name: Build PortalHR EXE
+name: Build BelgindoAttend EXE
 
 on:
   workflow_dispatch:
@@ -20,14 +19,15 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+          python -m pip install -r requirements.txt
+          python -m pip install pytest pyinstaller
 
       - name: Jalankan Unit Test
-        run: pytest test_logic.py test_lifecycle.py
+        run: |
+          python -m pytest test_logic.py test_lifecycle.py
 
       - name: Build EXE dengan PyInstaller
-        run: pyinstaller BelgindoAttend.spec --noconfirm
+        run: python -m PyInstaller BelgindoAttend.spec --noconfirm
 
       - name: Upload Hasil Build
         uses: actions/upload-artifact@v4
@@ -35,4 +35,3 @@ jobs:
           name: BelgindoAttend-Windows
           path: dist/
           if-no-files-found: error
-```
