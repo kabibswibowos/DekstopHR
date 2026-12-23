@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import sys
 import tempfile
 import webbrowser
 from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt, QTimer, QDate, QTime
-from PySide6.QtGui import QAction, QCursor, QKeySequence, QPixmap
+from PySide6.QtGui import QIcon, QAction, QColor, QCursor, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 import config
-from backend import Backend, SetupError
+from backend_appwrite import AppwriteBackend as Backend, SetupError
 from logic import WIB, entry_flags, hhmm, late_minutes, whatsapp_invite_url
 
 NAVY = "#102A43"
@@ -298,6 +299,17 @@ def _parse_any_date(val: object) -> dt.date | None:
     return None
 
 
+def _age_years(val: object) -> str:
+    """Umur kalender berdasarkan tanggal lahir dan tanggal hari ini."""
+    born = _parse_any_date(val)
+    if not born:
+        return "—"
+    today = dt.date.today()
+    if born > today:
+        return "—"
+    return str(today.year - born.year - ((today.month, today.day) < (born.month, born.day)))
+
+
 def _fmt_date_id(val: object) -> str:
     """Format tanggal atau tanggal lahir menjadi dd-mm-yyyy ala Indonesia."""
     if val is None or str(val).strip() in ("", "—"):
@@ -458,7 +470,7 @@ class PermissionApprovalsDialog(QDialog):
     def __init__(self, rows: list[tuple[str, list[object]]], on_review, parent=None) -> None:
         super().__init__(parent)
         self._on_review = on_review
-        self.setWindowTitle("Persetujuan Izin")
+        self.setWindowTitle("Portal HR")
         self.resize(900, 480)
         self.setMinimumSize(680, 360)
         self.setStyleSheet(STYLESHEET)
@@ -498,90 +510,242 @@ class PermissionApprovalsDialog(QDialog):
 
 
 class IndonesiaCalendarDialog(QDialog):
+    """Kalender bulanan: tanggal merah (libur nasional, Minggu) dan cuti bersama."""
+    BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus",
+             "September", "Oktober", "November", "Desember"]
+    HARI = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"]
+    MERAH, AMBER, ABU, TEKS = QColor("#C62828"), QColor("#D97706"), QColor("#B8C0CC"), QColor("#1F2937")
+
     def __init__(self, backend: Backend, parent=None) -> None:
         super().__init__(parent)
         self.be = backend
-        self.setWindowTitle("Kalender Hari Libur Indonesia")
-        self.resize(760, 520)
-        self.setMinimumSize(620, 420)
+        self.setWindowTitle("Kalender Nasional")
         self.setStyleSheet(STYLESHEET)
-        # Kalender resmi 2027 diinisialisasi satu kali saat belum ada data tahun tersebut.
+        self.setFixedWidth(440)
+        hari_ini = QDate.currentDate()
+        self.bulan = QDate(hari_ini.year(), hari_ini.month(), 1)
+        self.pilih = hari_ini
+        self._tahun: dict[int, dict[str, list]] = {}
         try:
             if not self.be.holidays(2027):
                 self.be.import_official_holidays_2027()
         except Exception as exc:
             QMessageBox.warning(self, "Kalender", f"Data kalender belum dapat disinkronkan: {exc}")
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.addWidget(QLabel("Kalender Hari Libur Indonesia", objectName="pageTitle"))
-        root.addWidget(QLabel("Kelola hari libur nasional dan cuti bersama. Cuti bersama untuk perusahaan swasta tetap mengikuti kebijakan perusahaan.", objectName="pageDesc"))
-        bar = QHBoxLayout()
-        self.year = QComboBox()
-        for y in range(2026, 2036): self.year.addItem(str(y), y)
-        self.year.setCurrentText("2027")
-        self.year.currentIndexChanged.connect(self.reload_rows)
-        bar.addWidget(QLabel("Tahun:")); bar.addWidget(self.year); bar.addStretch()
-        bar.addWidget(_make_btn("Impor Kalender Resmi 2027", self.import_2027))
-        root.addLayout(bar)
-        self.table = _make_table([("date", "Tanggal", 110), ("type", "Jenis", 130), ("name", "Keterangan", 360), ("source", "Sumber", 180)], sortable=True)
-        root.addWidget(self.table, 1)
-        actions = QHBoxLayout()
-        actions.addWidget(_make_btn("Tambah", self.add_row))
-        actions.addWidget(_make_btn("Ubah", self.edit_row))
-        actions.addWidget(_make_btn("Hapus", self.delete_row, role="red"))
-        actions.addStretch()
-        actions.addWidget(_make_btn("Tutup", self.accept, role="navy"))
-        root.addLayout(actions)
-        self.reload_rows()
+        root.setContentsMargins(14, 12, 14, 12)
+        nav = QHBoxLayout()
+        nav.addWidget(_make_btn("◀", lambda: self.geser(-1), role="navy"))
+        self.judul = QLabel(objectName="pageTitle")
+        self.judul.setAlignment(Qt.AlignCenter)
+        nav.addWidget(self.judul, 1)
+        nav.addWidget(_make_btn("▶", lambda: self.geser(1), role="navy"))
+        root.addLayout(nav)
+        self.grid = QTableWidget(6, 7)
+        self.grid.setHorizontalHeaderLabels(self.HARI)
+        self.grid.verticalHeader().setVisible(False)
+        self.grid.verticalHeader().setDefaultSectionSize(40)
+        self.grid.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.grid.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.grid.setSelectionMode(QTableWidget.NoSelection)
+        self.grid.setFocusPolicy(Qt.NoFocus)
+        self.grid.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.grid.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.grid.setFixedHeight(6 * 40 + 40)
+        self.grid.cellClicked.connect(self.klik)
+        root.addWidget(self.grid)
+        legenda = QLabel("<span style='color:#C62828'>■</span> Libur nasional / Minggu &nbsp;&nbsp;"
+                         "<span style='color:#D97706'>■</span> Cuti bersama")
+        legenda.setTextFormat(Qt.RichText)
+        root.addWidget(legenda)
+        self.info = QLabel()
+        self.info.setTextFormat(Qt.RichText)
+        self.info.setWordWrap(True)
+        root.addWidget(self.info)
+        self.daftar = QLabel(objectName="pageDesc")
+        self.daftar.setTextFormat(Qt.RichText)
+        self.daftar.setWordWrap(True)
+        root.addWidget(self.daftar)
+        aksi = QHBoxLayout()
+        aksi.addWidget(_make_btn("Tambah", self.tambah))
+        aksi.addWidget(_make_btn("Ubah", self.ubah))
+        aksi.addWidget(_make_btn("Hapus", self.hapus, role="red"))
+        aksi.addStretch()
+        aksi.addWidget(_make_btn("Impor 2027", self.import_2027))
+        aksi.addWidget(_make_btn("Tutup", self.accept, role="navy"))
+        root.addLayout(aksi)
+        self.render()
 
-    def reload_rows(self, *_):
-        try:
-            rows = self.be.holidays(self.year.currentData())
-            self.table.setRowCount(0)
-            for row in rows:
-                kind = "Hari Libur Nasional" if row.get("type") == "national" else "Cuti Bersama"
-                _set_row(self.table, self.table.rowCount(), [row.get("date", ""), kind, row.get("name", ""), row.get("source", "")], row_id=row.get("_id"))
-        except Exception as exc:
-            QMessageBox.critical(self, "Kalender", f"Gagal memuat kalender: {exc}")
+    # ---- data ----
+    def _libur(self, tahun: int) -> dict:
+        if tahun not in self._tahun:
+            peta: dict[str, list] = {}
+            try:
+                for r in self.be.holidays(tahun):
+                    peta.setdefault(str(r.get("date", "")), []).append(r)
+            except Exception as exc:
+                QMessageBox.critical(self, "Kalender", f"Gagal memuat kalender: {exc}")
+                return {}
+            self._tahun[tahun] = peta
+        return self._tahun[tahun]
 
-    def _edit(self, existing=None, existing_id=None):
-        dlg = QDialog(self); dlg.setWindowTitle("Data Kalender"); dlg.setStyleSheet(STYLESHEET); dlg.resize(420, 220)
+    def _baris(self, d: QDate) -> list:
+        return self._libur(d.year()).get(d.toString("yyyy-MM-dd"), [])
+
+    # ---- tampilan ----
+    def render(self) -> None:
+        awal, hari_ini = self.bulan, QDate.currentDate()
+        self.judul.setText(f"{self.BULAN[awal.month() - 1]} {awal.year()}")
+        mulai = awal.addDays(-(awal.dayOfWeek() % 7))  # kolom pertama = Minggu
+        self.grid.blockSignals(True)
+        for i in range(42):
+            d = mulai.addDays(i)
+            r, c = divmod(i, 7)
+            baris = self._baris(d)
+            item = QTableWidgetItem(str(d.day()))
+            item.setTextAlignment(Qt.AlignCenter)
+            item.setData(Qt.UserRole, d.toString("yyyy-MM-dd"))
+            if d.month() != awal.month():
+                warna = self.ABU
+            elif any(x.get("type") == "national" for x in baris) or c == 0:
+                warna = self.MERAH
+            elif baris:
+                warna = self.AMBER
+            else:
+                warna = self.TEKS
+            item.setForeground(warna)
+            huruf = item.font()
+            huruf.setBold(bool(baris) or d == hari_ini)
+            item.setFont(huruf)
+            if d == self.pilih:
+                item.setBackground(QColor("#CDEBEE"))
+            elif d == hari_ini:
+                item.setBackground(QColor("#E8F0FE"))
+            if baris:
+                item.setToolTip("\n".join(str(x.get("name", "")) for x in baris))
+            self.grid.setItem(r, c, item)
+        self.grid.blockSignals(False)
+        self.detail()
+
+    def detail(self) -> None:
+        from html import escape
+        jenis = lambda x: "Cuti bersama" if x.get("type") == "joint_leave" else "Libur nasional"
+        tgl = f"{self.pilih.day()} {self.BULAN[self.pilih.month() - 1]} {self.pilih.year()}"
+        baris = self._baris(self.pilih)
+        if baris:
+            isi = "<br>".join(f"{escape(str(x.get('name', '')))} — {jenis(x)}" for x in baris)
+        elif self.pilih.dayOfWeek() == 7:
+            isi = "Hari Minggu"
+        else:
+            isi = "Bukan tanggal merah"
+        self.info.setText(f"<b>{tgl}</b><br>{isi}")
+        bln = self.bulan.toString("yyyy-MM")
+        peta = self._libur(self.bulan.year())
+        daftar = [f"{int(k[8:])} {self.BULAN[self.bulan.month() - 1][:3]}: {escape(str(x.get('name', '')))}"
+                  f"{' (cuti bersama)' if x.get('type') == 'joint_leave' else ''}"
+                  for k in sorted(peta) if k.startswith(bln) for x in peta[k]]
+        self.daftar.setText("Bulan ini:<br>" + "<br>".join(daftar) if daftar else "Tidak ada tanggal merah bulan ini.")
+
+    def klik(self, r: int, c: int) -> None:
+        item = self.grid.item(r, c)
+        if not item:
+            return
+        self.pilih = QDate.fromString(item.data(Qt.UserRole), "yyyy-MM-dd")
+        if (self.pilih.year(), self.pilih.month()) != (self.bulan.year(), self.bulan.month()):
+            self.bulan = QDate(self.pilih.year(), self.pilih.month(), 1)
+            self.render()
+        else:
+            self.detail()
+
+    def geser(self, n: int) -> None:
+        self.bulan = self.bulan.addMonths(n)
+        self.pilih = QDate(self.bulan.year(), self.bulan.month(), min(self.pilih.day(), self.bulan.daysInMonth()))
+        self.render()
+
+    # ---- kelola data ----
+    def _pilih_baris(self, kata: str):
+        baris = self._baris(self.pilih)
+        if not baris:
+            QMessageBox.information(self, "Kalender", f"Tidak ada data pada tanggal ini yang dapat {kata}.")
+            return None
+        if len(baris) == 1:
+            return baris[0]
+        nama = [f"{x.get('name', '')} ({'cuti bersama' if x.get('type') == 'joint_leave' else 'nasional'})" for x in baris]
+        pilihan, ok = QInputDialog.getItem(self, "Kalender", "Pilih data:", nama, 0, False)
+        return baris[nama.index(pilihan)] if ok else None
+
+    def _form(self, existing=None) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Data Kalender")
+        dlg.setStyleSheet(STYLESHEET)
+        dlg.resize(400, 210)
         form = QVBoxLayout(dlg)
         form.addWidget(QLabel("Tanggal"))
-        date = QDateEdit(); date.setCalendarPopup(True); date.setDisplayFormat("yyyy-MM-dd"); date.setDate(QDate.fromString(existing[0], "yyyy-MM-dd") if existing else QDate(int(self.year.currentData()), 1, 1)); form.addWidget(date)
-        form.addWidget(QLabel("Jenis")); kind = QComboBox(); kind.addItem("Hari Libur Nasional", "national"); kind.addItem("Cuti Bersama", "joint_leave"); form.addWidget(kind)
-        if existing: kind.setCurrentIndex(max(0, kind.findData(existing[1])))
-        form.addWidget(QLabel("Nama / Keterangan")); name = QLineEdit(existing[2] if existing else ""); name.setPlaceholderText("Contoh: Hari Kemerdekaan RI"); form.addWidget(name)
-        buttons = QHBoxLayout(); buttons.addStretch(); save = _make_btn("Simpan", dlg.accept); cancel = _make_btn("Batal", dlg.reject, role="navy"); buttons.addWidget(save); buttons.addWidget(cancel); form.addLayout(buttons)
-        if dlg.exec() != QDialog.Accepted: return
+        tanggal = QDateEdit()
+        tanggal.setCalendarPopup(True)
+        tanggal.setDisplayFormat("yyyy-MM-dd")
+        tanggal.setDate(QDate.fromString(str(existing["date"]), "yyyy-MM-dd") if existing else self.pilih)
+        form.addWidget(tanggal)
+        form.addWidget(QLabel("Jenis"))
+        jenis = QComboBox()
+        jenis.addItem("Hari Libur Nasional", "national")
+        jenis.addItem("Cuti Bersama", "joint_leave")
+        if existing:
+            jenis.setCurrentIndex(max(0, jenis.findData(existing.get("type"))))
+        form.addWidget(jenis)
+        form.addWidget(QLabel("Nama / Keterangan"))
+        nama = QLineEdit(str(existing.get("name", "")) if existing else "")
+        nama.setPlaceholderText("Contoh: Hari Kemerdekaan RI")
+        form.addWidget(nama)
+        tombol = QHBoxLayout()
+        tombol.addStretch()
+        tombol.addWidget(_make_btn("Simpan", dlg.accept))
+        tombol.addWidget(_make_btn("Batal", dlg.reject, role="navy"))
+        form.addLayout(tombol)
+        if dlg.exec() != QDialog.Accepted:
+            return
         try:
-            new_id = self.be.save_holiday(date.date().toString("yyyy-MM-dd"), name.text(), kind.currentData(), "Manual HR")
-            if existing_id and existing_id != new_id:
-                self.be.delete_holiday(existing_id)
-            self.year.setCurrentText(date.date().toString("yyyy")); self.reload_rows()
-        except Exception as exc: QMessageBox.warning(self, "Kalender", str(exc))
+            baru = self.be.save_holiday(tanggal.date().toString("yyyy-MM-dd"), nama.text(), jenis.currentData(), "Manual HR")
+            if existing and existing.get("_id") != baru:
+                self.be.delete_holiday(existing["_id"])
+        except Exception as exc:
+            QMessageBox.warning(self, "Kalender", str(exc))
+            return
+        self._muat_ulang(tanggal.date())
 
-    def add_row(self): self._edit()
+    def _muat_ulang(self, tanggal: QDate) -> None:
+        self._tahun.clear()
+        self.pilih = tanggal
+        self.bulan = QDate(tanggal.year(), tanggal.month(), 1)
+        self.render()
 
-    def edit_row(self):
-        doc_id = _selected_id(self.table)
-        if not doc_id: QMessageBox.information(self, "Kalender", "Pilih tanggal yang akan diubah."); return
-        values = [self.table.item(self.table.currentRow(), c).text() if self.table.item(self.table.currentRow(), c) else "" for c in range(4)]
-        self._edit((values[0], "national" if values[1] == "Hari Libur Nasional" else "joint_leave", values[2]), existing_id=doc_id)
+    def tambah(self) -> None:
+        self._form()
 
-    def delete_row(self):
-        doc_id = _selected_id(self.table)
-        if not doc_id: QMessageBox.information(self, "Kalender", "Pilih tanggal yang akan dihapus."); return
-        if QMessageBox.question(self, "Hapus tanggal", "Hapus data kalender yang dipilih?") == QMessageBox.Yes:
-            try: self.be.delete_holiday(doc_id); self.reload_rows()
-            except Exception as exc: QMessageBox.warning(self, "Kalender", str(exc))
+    def ubah(self) -> None:
+        baris = self._pilih_baris("diubah")
+        if baris:
+            self._form(baris)
 
-    def import_2027(self):
-        if QMessageBox.question(self, "Impor kalender 2027", "Impor 18 hari libur nasional dan 8 tanggal cuti bersama berdasarkan SKB 3 Menteri 2027? Data pada tanggal/jenis yang sama akan diperbarui.") != QMessageBox.Yes: return
+    def hapus(self) -> None:
+        baris = self._pilih_baris("dihapus")
+        if baris and QMessageBox.question(self, "Hapus tanggal", f"Hapus “{baris.get('name', '')}”?") == QMessageBox.Yes:
+            try:
+                self.be.delete_holiday(baris["_id"])
+            except Exception as exc:
+                QMessageBox.warning(self, "Kalender", str(exc))
+                return
+            self._muat_ulang(self.pilih)
+
+    def import_2027(self) -> None:
+        if QMessageBox.question(self, "Impor kalender 2027", "Impor hari libur nasional dan cuti bersama resmi 2027 (SKB 3 Menteri)? Data pada tanggal dan jenis yang sama akan diperbarui.") != QMessageBox.Yes:
+            return
         try:
-            count = self.be.import_official_holidays_2027(); self.reload_rows()
-            QMessageBox.information(self, "Kalender", f"Berhasil mengimpor {count} tanggal kalender resmi 2027.")
-        except Exception as exc: QMessageBox.critical(self, "Kalender", f"Impor gagal: {exc}")
+            jumlah = self.be.import_official_holidays_2027()
+        except Exception as exc:
+            QMessageBox.critical(self, "Kalender", f"Impor gagal: {exc}")
+            return
+        self._muat_ulang(self.pilih)
+        QMessageBox.information(self, "Kalender", f"Berhasil mengimpor {jumlah} tanggal.")
 
 
 class PhotoDialog(QDialog):
@@ -645,6 +809,7 @@ class EmployeeDetailDialog(QDialog):
             ("Nomor telepon / WhatsApp", "phone"),
             ("Tempat lahir", "birthPlace"),
             ("Tanggal lahir", "_birthDate"),
+            ("Umur", "_age"),
             ("Jenis kelamin", "gender"),
             ("Alamat", "address"),
             ("Agama", "religion"),
@@ -668,6 +833,8 @@ class EmployeeDetailDialog(QDialog):
                 val = f"{emp.get('workStart', '')} – {emp.get('workEnd', '')}".strip(" –")
             elif key == "_birthDate":
                 val = _fmt_date_id(emp.get("birthDate"))
+            elif key == "_age":
+                val = f"{_age_years(emp.get('birthDate'))} tahun" if _age_years(emp.get("birthDate")) != "—" else "—"
             elif key == "_jobSection":
                 val = _get_job_section(emp) or "—"
             elif key == "_education":
@@ -784,8 +951,8 @@ class EmployeeDetailDialog(QDialog):
     def _reject_applicant(self) -> None:
         answer = QMessageBox.question(
             self, "Tolak pendaftaran",
-            "Pendaftaran akan ditolak. Foto KTP dan foto wajah terkait di Supabase akan dihapus, "
-            "seluruh data pendaftaran di Firestore dihapus tanpa menyimpan salinan data pribadi. "
+            "Pendaftaran akan ditolak. Foto KTP dan foto wajah terkait di Appwrite Storage akan dihapus, "
+            "seluruh data pendaftaran dihapus tanpa menyimpan salinan data pribadi. "
             "Pelamar dapat mendaftar kembali menggunakan akun yang sama. Lanjutkan?",
         )
         if answer != QMessageBox.Yes:
@@ -847,8 +1014,9 @@ class InterviewScheduleDialog(QDialog):
         self.date_edit.setDisplayFormat("dd-MM-yyyy")
         form.addWidget(self.date_edit, 0, 1)
         form.addWidget(QLabel("Waktu"), 1, 0)
-        self.time_edit = QTimeEdit(QTime(9, 0))
-        self.time_edit.setDisplayFormat("HH:mm")
+        # Kotak teks biasa: kursor tidak melompat antarbagian seperti pada QTimeEdit.
+        self.time_edit = QLineEdit("09:00")
+        self.time_edit.setPlaceholderText("Contoh: 09:30, 9.30, atau 0930")
         form.addWidget(self.time_edit, 1, 1)
         form.addWidget(QLabel("Lokasi / catatan"), 2, 0, Qt.AlignTop)
         self.note_edit = QLineEdit()
@@ -861,10 +1029,24 @@ class InterviewScheduleDialog(QDialog):
         buttons.addWidget(_make_btn("Simpan jadwal", self.accept))
         layout.addLayout(buttons)
 
+    def _jam(self):
+        m = re.fullmatch(r"\s*([01]?\d|2[0-3])[:.]?([0-5]\d)\s*", self.time_edit.text())
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    def accept(self) -> None:
+        jam = self._jam()
+        if jam is None:
+            QMessageBox.warning(self, "Waktu", "Format jam tidak valid. Contoh: 09:30")
+            self.time_edit.setFocus()
+            self.time_edit.selectAll()
+            return
+        self.time_edit.setText("%02d:%02d" % jam)
+        super().accept()
+
     def values(self):
         date = self.date_edit.date()
-        time = self.time_edit.time()
-        interview_at = dt.datetime(date.year(), date.month(), date.day(), time.hour(), time.minute(), tzinfo=WIB)
+        jam, menit = self._jam()
+        interview_at = dt.datetime(date.year(), date.month(), date.day(), jam, menit, tzinfo=WIB)
         return interview_at, self.note_edit.text().strip()
 
 
@@ -1045,13 +1227,13 @@ class PendingApplicantsDialog(QDialog):
 class SettingsDialog(QDialog):
     """Jendela terpisah untuk pengaturan kehadiran & retensi foto."""
 
-    def __init__(self, parent_app: HadirankuHRApp) -> None:
+    def __init__(self, parent_app: PortalHRApp) -> None:
         super().__init__(parent_app)
         self.main_app = parent_app
         self.be = parent_app.be
         self.office = dict(parent_app.office)
 
-        self.setWindowTitle("Pengaturan — Belgindo Attend")
+        self.setWindowTitle("Pengaturan — Portal HR")
         self.resize(720, 560)
         self.setMinimumSize(600, 440)
         self.setStyleSheet(STYLESHEET)
@@ -1072,7 +1254,7 @@ class SettingsDialog(QDialog):
         eye = QLabel("KONFIGURASI", objectName="eyebrow")
         title = QLabel("Pengaturan kehadiran", objectName="pageTitle")
         desc = QLabel(
-            "Disimpan di Firebase dan langsung dipakai aplikasi karyawan pada absen berikutnya.",
+            "Disimpan di Appwrite dan langsung dipakai aplikasi karyawan pada absen berikutnya.",
             objectName="pageDesc",
         )
         desc.setWordWrap(True)
@@ -1131,14 +1313,18 @@ class SettingsDialog(QDialog):
         l_layout.addWidget(note)
         layout.addWidget(loc_panel)
 
+        bucket_name = getattr(config, "APPWRITE_BUCKET", "berkas")
+        endpoint = getattr(config, "APPWRITE_ENDPOINT", "https://sgp.cloud.appwrite.io/v1")
+        purge_day = getattr(config, "PHOTO_PURGE_DAY", 10)
+
         ret_panel, ret_layout = _make_panel(
             "Foto & retensi",
-            f"Bucket '{config.SUPABASE_BUCKET}' ({config.SUPABASE_REGION}). "
-            "Foto master wajah permanen; riwayat kehadiran di Firebase tetap selamanya.",
+            f"Bucket Appwrite '{bucket_name}' ({endpoint}). "
+            "Foto master wajah permanen; riwayat kehadiran di Appwrite tetap selamanya.",
         )
         ret_layout.setSpacing(8)
         ret_info = QLabel(
-            f"Foto absensi dari bulan SEBELUMNYA dihapus pada/setelah tanggal {config.PHOTO_PURGE_DAY} "
+            f"Foto absensi dari bulan SEBELUMNYA dihapus pada/setelah tanggal {purge_day} "
             "(otomatis saat aplikasi ini dibuka, sekali per bulan).",
         )
         ret_info.setWordWrap(True)
@@ -1192,7 +1378,7 @@ class SettingsDialog(QDialog):
         self.fill_settings()
 
 
-class HadirankuHRApp(QMainWindow):
+class PortalHRApp(QMainWindow):
     def __init__(self, backend: Backend) -> None:
         super().__init__()
         self.be = backend
@@ -1212,7 +1398,7 @@ class HadirankuHRApp(QMainWindow):
         self._absent_today_list: list[list[object]] = []
         self._late_today_list: list[list[object]] = []
 
-        self.setWindowTitle("Belgindo Attend — Portal HR")
+        self.setWindowTitle("Portal HR")
         self.resize(BASE_W, BASE_H)
         self.setMinimumSize(920, 580)
         self._center_on_screen()
@@ -1241,10 +1427,7 @@ class HadirankuHRApp(QMainWindow):
         self.approval_timer.timeout.connect(self.refresh_permission_badges)
         self.approval_timer.start(15000)
 
-        # Tampilkan jendela terlebih dahulu. Pemuatan Firestore dijalankan
-        # setelah event loop aktif agar pengguna tidak melihat proses seolah
-        # aplikasi gagal membuka jendela.
-        self.say("Menghubungkan ke Firebase dan memuat data...")
+        self.say("Menghubungkan ke Appwrite dan memuat data...")
         QTimer.singleShot(100, self.reload_all)
 
     def _center_on_screen(self) -> None:
@@ -1289,7 +1472,6 @@ class HadirankuHRApp(QMainWindow):
     def _build_menu_bar(self) -> None:
         menubar = self.menuBar()
 
-        # Menu Berkas
         m_file = menubar.addMenu("&Berkas")
         act_reload = QAction("Muat Ulang Data", self)
         act_reload.setShortcut(QKeySequence("F5"))
@@ -1307,7 +1489,6 @@ class HadirankuHRApp(QMainWindow):
         act_exit.triggered.connect(self.close)
         m_file.addAction(act_exit)
 
-        # Menu Kehadiran
         m_att = menubar.addMenu("Ke&hadiran")
         for label, tab_key in (
             ("Ringkasan Hari Ini", "Ringkasan"),
@@ -1326,7 +1507,6 @@ class HadirankuHRApp(QMainWindow):
         act_calendar.triggered.connect(self.open_indonesia_calendar)
         m_att.addAction(act_calendar)
 
-        # Menu Karyawan
         m_emp = menubar.addMenu("&Karyawan")
         act_emp_tab = QAction("Kelola Karyawan", self)
         act_emp_tab.triggered.connect(lambda: self._open_tab("Karyawan"))
@@ -1340,8 +1520,10 @@ class HadirankuHRApp(QMainWindow):
         act_pending.triggered.connect(self.open_pending_applicants)
         m_emp.addAction(act_pending)
 
-        # Menu Pengaturan (membuka jendela baru)
         m_cfg = menubar.addMenu("&Pengaturan")
+        act_jadwal = QAction("Divisi && Jadwal Kerja...", self)
+        act_jadwal.triggered.connect(self.open_schedule_window)
+        m_cfg.addAction(act_jadwal)
         act_settings = QAction("Pengaturan Kehadiran && Retensi...", self)
         act_settings.setShortcut(QKeySequence("Ctrl+,"))
         act_settings.triggered.connect(self.open_settings_window)
@@ -1351,20 +1533,18 @@ class HadirankuHRApp(QMainWindow):
         act_purge.triggered.connect(lambda: self.purge(manual=True))
         m_cfg.addAction(act_purge)
 
-        # Menu Bantuan
         m_help = menubar.addMenu("&Bantuan")
-        act_about = QAction("Tentang Belgindo Attend", self)
+        act_about = QAction("Tentang Portal HR", self)
         act_about.triggered.connect(self._show_about)
         m_help.addAction(act_about)
 
     def _show_about(self) -> None:
         QMessageBox.information(
             self,
-            "Tentang Belgindo Attend",
-            "Belgindo Attend — Portal HR",
+            "Tentang Portal HR",
+            "Portal HR",
         )
 
-    # ------------------------------------------------------------ header & tabs
     def _build_header(self, parent_layout: QVBoxLayout) -> None:
         header = QWidget(objectName="header")
         h_layout = QHBoxLayout(header)
@@ -1376,7 +1556,7 @@ class HadirankuHRApp(QMainWindow):
         badge.setAlignment(Qt.AlignCenter)
         h_layout.addWidget(badge)
 
-        h_layout.addWidget(QLabel("Belgindo Attend", objectName="headerTitle"))
+        h_layout.addWidget(QLabel("Portal HR", objectName="headerTitle"))
         h_layout.addStretch()
 
         h_layout.addWidget(_make_btn("Daftar Karyawan Tetap", self.open_permanent_employees))
@@ -1391,7 +1571,6 @@ class HadirankuHRApp(QMainWindow):
 
         self.nb = QTabWidget()
         self.tabs: dict[str, QWidget] = {}
-        # Pendaftar tetap menjadi tab terakhir; persetujuan izin dibuka sebagai window.
         for name in ("Ringkasan", "Absensi", "Tidak Masuk", "Izin Terlambat", "Lembur", "Karyawan", "Pengawasan Tim", "Pendaftar"):
             page = QWidget()
             p_layout = QVBoxLayout(page)
@@ -1421,7 +1600,6 @@ class HadirankuHRApp(QMainWindow):
             self.refresh_team_monitoring()
 
     def _employee_history_summary(self, uid: str) -> str:
-        """Hitung riwayat izin terlambat, ambil cuti, dan tidak masuk (tanpa izin) untuk tahun berjalan."""
         year_str = str(dt.datetime.now(WIB).year)
 
         def _in_current_year(val: object) -> bool:
@@ -1481,6 +1659,11 @@ class HadirankuHRApp(QMainWindow):
         )
         self._child_windows.append(dlg)
         dlg.exec()
+
+    def open_schedule_window(self) -> None:
+        from jadwal_hr import JadwalDialog
+        JadwalDialog(self.employees, self.be, self).exec()
+        self.reload_all()
 
     def open_settings_window(self) -> None:
         dlg = SettingsDialog(self)
@@ -1565,15 +1748,24 @@ class HadirankuHRApp(QMainWindow):
         self._child_windows.append(dlg)
         dlg.exec()
 
-    # ------------------------------------------------------------ Ringkasan (Dashboard)
     def _build_overview(self) -> None:
         layout = self.tabs["Ringkasan"].layout()
         self._add_heading(
             layout,
             "Dashboard HR",
             "Ringkasan kehadiran hari ini",
-            "Angka dihitung dari data Firebase secara langsung. Klik kartu indikator untuk melihat siapa saja.",
+            "Angka dihitung dari data Appwrite secara langsung. Klik kartu indikator untuk melihat siapa saja.",
         )
+        # Judul dan tombol dashboard dalam satu baris, tombol rata kanan.
+        judul = layout.itemAt(layout.count() - 2).widget()
+        posisi = layout.indexOf(judul)
+        layout.removeWidget(judul)
+        baris = QHBoxLayout()
+        baris.addWidget(judul)
+        baris.addStretch()
+        baris.addWidget(_make_btn("Pemberitahuan", self.open_notifications))
+        baris.addWidget(_make_btn("Kalender Nasional", self.open_indonesia_calendar, role="navy"))
+        layout.insertLayout(posisi, baris)
 
         cards_row = QHBoxLayout()
         cards_row.setSpacing(8)
@@ -1669,7 +1861,6 @@ class HadirankuHRApp(QMainWindow):
             )
 
     def _approved_absence_map_today(self, today_date: dt.date) -> dict[str, str]:
-        """Map uid -> keterangan pengajuan disetujui yang mencakup tanggal hari ini."""
         result: dict[str, str] = {}
         for row in self.absence_rows.values():
             if str(row.get("status") or "").lower() != "approved":
@@ -1714,7 +1905,7 @@ class HadirankuHRApp(QMainWindow):
             pulang_str = hhmm((r.get("checkOut") or {}).get("ts"))
             present_list.append([emp_name, pos_str, sec_str, masuk_str, pulang_str])
 
-            late = late_minutes(r["checkIn"]["ts"], e.get("workStart", "08:00"))
+            late = late_minutes(r["checkIn"]["ts"], r["checkIn"].get("scheduleStart") or "08:00")
             fl = entry_flags(r["checkIn"], self.office) + entry_flags(r.get("checkOut"), self.office)
             flags_str = ", ".join(fl)
             if late:
@@ -1756,7 +1947,6 @@ class HadirankuHRApp(QMainWindow):
 
         self.lbl_missing.setText(("Belum absen: " + ", ".join(missing_names)) if missing_names else "")
 
-    # ------------------------------------------------------------ Pendaftar & persetujuan izin
     def _build_applicants_tab(self) -> None:
         layout = self.tabs["Pendaftar"].layout()
         self._add_heading(layout, "Rekrutmen", "Pendaftar", "Daftar calon karyawan yang masih menjalani proses rekrutmen.")
@@ -1820,6 +2010,10 @@ class HadirankuHRApp(QMainWindow):
             result.append((key, [date_label, name, kind_label, reason, "Menunggu"]))
         return result
 
+    def open_notifications(self) -> None:
+        from pemberitahuan_hr import PemberitahuanDialog
+        PemberitahuanDialog(self.be, self).exec()
+
     def open_indonesia_calendar(self) -> None:
         dlg = IndonesiaCalendarDialog(self.be, self)
         dlg.exec()
@@ -1860,7 +2054,6 @@ class HadirankuHRApp(QMainWindow):
             self.say("Status persetujuan izin berhasil diperbarui.")
             self.load_absences()
             self.load_late_permissions()
-            # Tutup dan buka kembali window agar daftar langsung mencerminkan status terbaru.
             for dlg in reversed(self._child_windows):
                 if isinstance(dlg, PermissionApprovalsDialog) and dlg.isVisible():
                     dlg.accept()
@@ -1890,7 +2083,6 @@ class HadirankuHRApp(QMainWindow):
         except Exception as exc:
             self.say(f"Indikator persetujuan belum dapat diperbarui: {exc}")
 
-    # ------------------------------------------------------------ Karyawan
     def _build_employees(self) -> None:
         layout = self.tabs["Karyawan"].layout()
         self._add_heading(
@@ -1931,6 +2123,7 @@ class HadirankuHRApp(QMainWindow):
         cols = [
             ("nama", "Nama", 150),
             ("email", "Email", 180),
+            ("umur", "Umur", 65),
             ("status", "Status", 75),
             ("role", "Jabatan HR", 125),
             ("jabatan", "Posisi", 115),
@@ -2041,7 +2234,7 @@ class HadirankuHRApp(QMainWindow):
         self.emp_job_filter.blockSignals(False)
 
     def _apply_emp_sort_preset(self, idx: int) -> None:
-        col_map = {0: (0, Qt.AscendingOrder), 1: (3, Qt.AscendingOrder), 2: (4, Qt.AscendingOrder)}
+        col_map = {0: (0, Qt.AscendingOrder), 1: (4, Qt.AscendingOrder), 2: (5, Qt.AscendingOrder)}
         col, order = col_map.get(idx, (0, Qt.AscendingOrder))
         self.tv_emp.sortItems(col, order)
 
@@ -2079,6 +2272,7 @@ class HadirankuHRApp(QMainWindow):
                 [
                     e.get("name", ""),
                     e.get("email", ""),
+                    (f"{_age_years(e.get('birthDate'))} th" if _age_years(e.get("birthDate")) != "—" else "—"),
                     e.get("status", ""),
                     ("Mandor/Koordinator" if e.get("isCoordinator") is True else "Karyawan"),
                     pos_val or "(kosong)",
@@ -2114,9 +2308,10 @@ class HadirankuHRApp(QMainWindow):
         e = self.employees[uid]
         sec_val = _get_job_section(e)
         birth_id = _fmt_date_id(e.get("birthDate"))
+        age_id = _age_years(e.get("birthDate"))
         self.lbl_emp.setText(
             f"{e.get('name', '')}\n{e.get('email', '')}\nHP: {e.get('phone', '')}\n"
-            f"Posisi: {sec_val or '—'}\nAlamat: {e.get('address', '')}\nLahir: {birth_id}"
+            f"Posisi: {sec_val or '—'}\nAlamat: {e.get('address', '')}\nLahir: {birth_id} · Umur: {age_id + ' tahun' if age_id != '—' else '—'}"
         )
         self.lbl_emp_history.setText(self._employee_history_summary(uid))
         self.e_pos.setText(str(e.get("position") or ""))
@@ -2232,7 +2427,6 @@ class HadirankuHRApp(QMainWindow):
             self.sel_uid = None
             self.reload_all()
 
-    # ------------------------------------------------------------ Absensi
     def _build_team_monitoring(self) -> None:
         layout = self.tabs["Pengawasan Tim"].layout()
         self._add_heading(layout, "Pengawasan lapangan", "Mandor & Anak Buah",
@@ -2344,8 +2538,9 @@ class HadirankuHRApp(QMainWindow):
         for rid, r in rows:
             e = self.employees.get(r.get("uid"), {})
             ci, co = r.get("checkIn"), r.get("checkOut")
-            late = late_minutes(ci["ts"], e.get("workStart", "08:00")) if ci else 0
+            late = late_minutes(ci["ts"], ci.get("scheduleStart") or "08:00") if ci else 0
             fl = entry_flags(ci, self.office) + [f"pulang: {x}" for x in entry_flags(co, self.office)]
+            fl += [x for x in ((ci or {}).get("status"), (ci or {}).get("catatan"), (co or {}).get("catatan")) if x and x != "normal"]
             self.records[rid] = r
             _set_row(
                 self.tv_att,
@@ -2412,7 +2607,6 @@ class HadirankuHRApp(QMainWindow):
         wb.save(path)
         QMessageBox.information(self, "Ekspor", f"Tersimpan:\n{path}")
 
-    # ------------------------------------------------------------ Pengajuan tidak masuk
     def _build_absences(self) -> None:
         layout = self.tabs["Tidak Masuk"].layout()
         self._add_heading(
@@ -2495,7 +2689,6 @@ class HadirankuHRApp(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Lampiran", f"Tidak dapat membuka foto pendukung.\n\n{exc}")
 
-    # ------------------------------------------------------------ Izin terlambat
     def _build_late_permissions(self) -> None:
         layout = self.tabs["Izin Terlambat"].layout()
         self._add_heading(
@@ -2564,7 +2757,6 @@ class HadirankuHRApp(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Izin terlambat", str(exc))
 
-    # ------------------------------------------------------------ Lembur
     def _build_overtimes(self) -> None:
         layout = self.tabs["Lembur"].layout()
         self._add_heading(
@@ -2587,8 +2779,8 @@ class HadirankuHRApp(QMainWindow):
             ("pekerjaan", "Pekerjaan lembur", 240),
             ("mandor", "Mandor penanggung jawab", 170),
             ("akhir_pengajuan", "Target selesai", 95),
-            ("mulai", "Mulai aktual", 85),
-            ("selesai", "Selesai aktual", 85),
+            ("mulai", "Jam mulai", 85),
+            ("selesai", "Jam selesai", 85),
             ("durasi", "Durasi", 95),
             ("status", "Status pengajuan", 125),
             ("manager", "Persetujuan Mandor", 140),
@@ -2695,15 +2887,15 @@ class HadirankuHRApp(QMainWindow):
         except Exception as exc:
             self.say(f"Pemeriksaan pemberitahuan lembur gagal: {exc}")
 
-    # ------------------------------------------------------------ retensi & muat data
     def purge(self, manual: bool) -> None:
         today = dt.datetime.now(WIB).date()
         cur = today.strftime("%Y-%m")
+        purge_day = int(getattr(config, "PHOTO_PURGE_DAY", 10))
         try:
             last = self.be.last_purge()
-            if today.day < config.PHOTO_PURGE_DAY:
+            if today.day < purge_day:
                 if manual:
-                    QMessageBox.information(self, "Pembersihan", f"Belum tanggal {config.PHOTO_PURGE_DAY}.")
+                    QMessageBox.information(self, "Pembersihan", f"Belum tanggal {purge_day}.")
                 return
             if last == cur and not manual:
                 return
@@ -2747,10 +2939,17 @@ class HadirankuHRApp(QMainWindow):
 
 
 def main() -> None:
+    if sys.platform == "win32":  # agar taskbar tidak memakai ikon Python
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("com.portalbr.hr")
     app = QApplication(sys.argv)
+    from ikon import ikon
+    app.setApplicationName("Portal HR")
+    app.setWindowIcon(ikon())  # berlaku untuk semua jendela
     app.setStyleSheet(STYLESHEET)
     try:
-        be = Backend()
+        from backend_appwrite import AppwriteBackend
+        be = AppwriteBackend()
     except SetupError as exc:
         QMessageBox.critical(None, "Konfigurasi belum lengkap", str(exc))
         sys.exit(1)
@@ -2758,7 +2957,7 @@ def main() -> None:
         QMessageBox.critical(None, "Gagal terhubung", str(exc))
         sys.exit(1)
 
-    win = HadirankuHRApp(be)
+    win = PortalHRApp(be)
     win.show()
     sys.exit(app.exec())
 

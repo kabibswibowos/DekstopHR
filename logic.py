@@ -2,16 +2,22 @@
 import datetime as dt
 import re
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-WIB = ZoneInfo("Asia/Jakarta")
+# Asia/Jakarta selalu UTC+07:00 dan tidak menerapkan daylight saving time.
+# Gunakan database IANA jika tersedia; fallback fixed-offset menjaga aplikasi
+# Desktop tetap berjalan pada paket Windows yang tidak membawa tzdata.
+try:
+    WIB = ZoneInfo("Asia/Jakarta")
+except (ZoneInfoNotFoundError, ModuleNotFoundError):
+    WIB = dt.timezone(dt.timedelta(hours=7), name="WIB")
 DEFAULT_OFFICE = {
     "lat": -7.050674,
     "lng": 110.632633,
     "radiusM": 100.0,
     "maxAccuracyM": 50.0,
     "faceThreshold": 0.65,
-    "spoofThreshold": 0.20,
+    "spoofThreshold": 1.0,
     "hrContact": "kabib.belgindo@gmail.com",
 }
 
@@ -21,7 +27,7 @@ BASE_REMAINING_LEAVE = ANNUAL_LEAVE_QUOTA - LEBARAN_LEAVE_DEDUCTION  # 6
 
 REJECTION_RETENTION_DAYS = 30
 FACE_ENROLLMENT_HOURS = 2
-LIFECYCLE_STATUSES = ("pending", "invited", "face_ready", "active")
+LIFECYCLE_STATUSES = ("pending", "invited", "face_ready", "active", "inactive")
 
 
 def to_wib(ts):
@@ -146,10 +152,19 @@ def calculate_employee_leave_balance(
         status = str(req.get("status") or "pending").lower()
         if status == "rejected":
             continue
-        d_str = str(req.get("startDate") or req.get("date") or "")
-        if d_str and not d_str.startswith(f"{target_year}-"):
+        start = _parse_iso_date(req.get("startDate") or req.get("date"))
+        end = _parse_iso_date(req.get("endDate") or req.get("date") or start)
+        if not start:
             continue
-        ded, notes = leave_deduction_for_request(req, holidays=holidays)
+        if not end or end < start:
+            end = start
+        year_start = dt.date(target_year, 1, 1)
+        year_end = dt.date(target_year, 12, 31)
+        clipped_start, clipped_end = max(start, year_start), min(end, year_end)
+        if clipped_end < clipped_start:
+            continue
+        scoped = dict(req, startDate=clipped_start.isoformat(), endDate=clipped_end.isoformat())
+        ded, notes = leave_deduction_for_request(scoped, holidays=holidays)
         if status == "approved":
             used_approved += ded
         elif status == "pending":
