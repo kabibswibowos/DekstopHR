@@ -1,7 +1,7 @@
 """Pengelolaan surat peringatan karyawan oleh HR."""
 from PySide6.QtCore import Qt, QDate
 from PySide6.QtWidgets import (
-    QComboBox, QDateEdit, QDialog, QFormLayout, QHBoxLayout, QLabel,
+    QComboBox, QCompleter, QDateEdit, QDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
     QPushButton, QVBoxLayout,
 )
@@ -15,17 +15,25 @@ class SuratPeringatanDialog(QDialog):
         self.resize(760, 650)
         root = QVBoxLayout(self)
         form = QFormLayout()
-        self.employee = QComboBox()
+        self.employee = QLineEdit()
+        self.employee.setPlaceholderText("Ketik nama atau ID karyawan untuk mencari…")
         self.employee_by_uid = {}
+        self.employee_uid_by_label = {}
         try:
             employees = self.be.employees()
             for uid, e in sorted(employees.items(), key=lambda x: str(x[1].get("name") or "").lower()):
                 if e.get("status") in ("active", "leave"):
                     label = f"{e.get('name') or uid} · {e.get('employeeId') or uid}"
-                    self.employee.addItem(label, uid)
                     self.employee_by_uid[uid] = label
+                    self.employee_uid_by_label[label] = uid
         except Exception as exc:
             QMessageBox.warning(self, "Surat Peringatan", f"Gagal memuat karyawan: {exc}")
+        labels = sorted(self.employee_uid_by_label.keys(), key=str.lower)
+        completer = QCompleter(labels, self)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.employee.setCompleter(completer)
         self.kind = QComboBox(); self.kind.addItems(["SP1", "SP2", "SP3"])
         self.number = QLineEdit(); self.number.setMaxLength(80); self.number.setPlaceholderText("Nomor surat resmi")
         self.date = QDateEdit(QDate.currentDate()); self.date.setCalendarPopup(True); self.date.setDisplayFormat("yyyy-MM-dd")
@@ -66,9 +74,9 @@ class SuratPeringatanDialog(QDialog):
             QMessageBox.warning(self, "Surat Peringatan", f"Gagal memuat riwayat: {exc}")
 
     def issue(self):
-        uid = self.employee.currentData()
+        uid = self.employee_uid_by_label.get(self.employee.text().strip())
         if not uid:
-            QMessageBox.warning(self, "Surat Peringatan", "Pilih karyawan terlebih dahulu.")
+            QMessageBox.warning(self, "Surat Peringatan", "Pilih nama karyawan dari daftar hasil pencarian. Ketik beberapa karakter lalu pilih nama yang sesuai.")
             return
         if QMessageBox.question(self, "Konfirmasi", "Terbitkan surat peringatan resmi untuk karyawan ini?") != QMessageBox.Yes:
             return

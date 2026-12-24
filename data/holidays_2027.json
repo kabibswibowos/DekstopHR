@@ -1,0 +1,33 @@
+{
+  "source": "SKB 3 Menteri nomor 1205/2026, 3/2026, 2/2026 (perlu diverifikasi ulang HR sebelum diterapkan; tanggal Hijriah dapat bergeser)",
+  "rows": [
+    {"tanggal": "2026-12-24", "name": "Cuti Bersama Natal", "jenis": "joint_leave"},
+    {"tanggal": "2026-12-25", "name": "Hari Raya Natal", "jenis": "national"},
+    {"tanggal": "2027-01-01", "name": "Tahun Baru 2027 Masehi", "jenis": "national"},
+    {"tanggal": "2027-01-05", "name": "Isra Mikraj Nabi Muhammad SAW 1448 H", "jenis": "national"},
+    {"tanggal": "2027-02-06", "name": "Tahun Baru Imlek 2578 Kongzili", "jenis": "national"},
+    {"tanggal": "2027-02-05", "name": "Cuti Bersama Tahun Baru Imlek", "jenis": "joint_leave"},
+    {"tanggal": "2027-03-08", "name": "Hari Suci Nyepi (Tahun Baru Saka 1949)", "jenis": "national"},
+    {"tanggal": "2027-03-09", "name": "Cuti Bersama Idulfitri 1448 H", "jenis": "joint_leave"},
+    {"tanggal": "2027-03-10", "name": "Idulfitri 1448 Hijriah", "jenis": "national"},
+    {"tanggal": "2027-03-11", "name": "Idulfitri 1448 Hijriah", "jenis": "national"},
+    {"tanggal": "2027-03-12", "name": "Cuti Bersama Idulfitri 1448 H", "jenis": "joint_leave"},
+    {"tanggal": "2027-03-15", "name": "Cuti Bersama Idulfitri 1448 H", "jenis": "joint_leave"},
+    {"tanggal": "2027-03-25", "name": "Cuti Bersama Wafat Yesus Kristus", "jenis": "joint_leave"},
+    {"tanggal": "2027-03-26", "name": "Wafat Yesus Kristus", "jenis": "national"},
+    {"tanggal": "2027-03-28", "name": "Kebangkitan Yesus Kristus (Paskah)", "jenis": "national"},
+    {"tanggal": "2027-05-01", "name": "Hari Buruh Internasional", "jenis": "national"},
+    {"tanggal": "2027-05-06", "name": "Kenaikan Yesus Kristus", "jenis": "national"},
+    {"tanggal": "2027-05-17", "name": "Iduladha 1448 Hijriah", "jenis": "national"},
+    {"tanggal": "2027-05-18", "name": "Cuti Bersama Iduladha 1448 H", "jenis": "joint_leave"},
+    {"tanggal": "2027-05-19", "name": "Cuti Bersama Hari Raya Waisak", "jenis": "joint_leave"},
+    {"tanggal": "2027-05-20", "name": "Hari Raya Waisak 2571 BE", "jenis": "national"},
+    {"tanggal": "2027-06-01", "name": "Hari Lahir Pancasila", "jenis": "national"},
+    {"tanggal": "2027-06-06", "name": "1 Muharam Tahun Baru Islam 1449 H", "jenis": "national"},
+    {"tanggal": "2027-08-15", "name": "Maulid Nabi Muhammad SAW", "jenis": "national"},
+    {"tanggal": "2027-08-17", "name": "Proklamasi Kemerdekaan RI", "jenis": "national"},
+    {"tanggal": "2027-12-24", "name": "Cuti Bersama Natal", "jenis": "joint_leave"},
+    {"tanggal": "2027-12-25", "name": "Kelahiran Yesus Kristus (Natal)", "jenis": "national"},
+    {"tanggal": "2027-12-26", "name": "Isra Mikraj Nabi Muhammad SAW 1449 H", "jenis": "national"}
+  ]
+}

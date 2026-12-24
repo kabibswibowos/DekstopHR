@@ -1,6 +1,9 @@
 """Lapisan data HR untuk Appwrite TablesDB dan Storage.
 
-Kunci dibaca dari apikey.txt di folder aplikasi.
+Kunci API di apikey.txt disarankan BERTIPE READ-ONLY (scope tablesdb.read +
+storage.read) — TS-02. Semua penulisan dan pengiriman push dikerjakan Function
+API melalui sesi HR (login email+password; lihat login() dan hr_action()) agar
+jejak audit memakai identitas HR yang tervalidasi server (SD-01).
 Endpoint/project diselaraskan dengan Portal BR (Android) dan Function api.
 """
 from __future__ import annotations
@@ -14,6 +17,7 @@ import math
 import os
 import re
 import secrets
+import time
 import unicodedata
 import sys
 
@@ -119,8 +123,19 @@ def konversi(row):
     return d
 
 
+# Sesi HR aktif (SD-01): identitas berasal dari login Appwrite yang tervalidasi
+# server, bukan dari klaim nama pengguna OS.
+HR_SESSION: dict = {"email": "", "jwt": "", "jwt_at": 0.0, "secret": ""}
+
+
 def _hr_decision_audit():
-    """Return traceable desktop reviewer metadata; configure BELGINDO_HR_OPERATOR for HR identity."""
+    """Metadata peninjau untuk jejak audit. Sesi HR login (email Appwrite) yang
+    tervalidasi server selalu dipakai bila tersedia; akun OS hanya fallback
+    untuk mode baca-saja."""
+    email = (HR_SESSION.get("email") or "").strip()
+    if email:
+        return {"reviewedBy": email[:128], "reviewSource": "appwrite_session_verified",
+                "reviewHost": socket.gethostname()[:128], "reviewedAt": _iso()}
     operator = (os.getenv("BELGINDO_HR_OPERATOR") or "").strip()
     if operator:
         source = "configured_hr_operator"
@@ -168,6 +183,8 @@ class _Reviews:
 
 class AppwriteBackend:
     def __init__(self, folder=None):
+        # TS-02: apikey.txt disarankan berisi kunci READ-ONLY (tablesdb.read +
+        # storage.read). Hak tulis/push dikerjakan lewat sesi HR di Function.
         p = os.path.join(folder or base_dir(), "apikey.txt")
         if not os.path.exists(p):
             raise SetupError("apikey.txt tidak ditemukan di:\n" + p)
@@ -179,6 +196,73 @@ class AppwriteBackend:
             "Content-Type": "application/json",
             "X-Appwrite-Key": key,
         }
+        # Cache daftar karyawan (RD-05) agar pengiriman pemberitahuan beruntun
+        # tidak memuat ulang seluruh tabel setiap kali.
+        self._emp_cache: dict | None = None
+        self._emp_cache_at = 0.0
+        self._emp_cache_ttl = 60.0
+
+    # ---- Sesi HR (SD-01/TS-02) ----
+
+    @property
+    def hr_email(self) -> str:
+        return (HR_SESSION.get("email") or "").strip()
+
+    def login(self, email: str, password: str) -> str:
+        """Masuk sebagai akun HR (email + password Appwrite). Identitas ini yang
+        dicatat Function pada jejak audit dan memungkinkan aksi hr_*. Password
+        akun HR dapat diatur dari aplikasi Android (aksi hr_atur_password_desktop)."""
+        email = str(email or "").strip()
+        if not email or not password:
+            raise ValueError("Email dan password wajib diisi.")
+        r = requests.post(BASE + "/account/sessions/email",
+                          headers={"X-Appwrite-Project": PROJECT, "Content-Type": "application/json"},
+                          json={"email": email, "password": password}, timeout=30)
+        if r.status_code >= 400:
+            raise RuntimeError("Login HR gagal: " + (r.json().get("message") or f"HTTP {r.status_code}"))
+        HR_SESSION["secret"] = r.json().get("secret") or ""
+        HR_SESSION["email"] = email
+        self._refresh_jwt()
+        return email
+
+    def _refresh_jwt(self) -> None:
+        if not HR_SESSION.get("secret"):
+            raise RuntimeError("Belum ada sesi HR. Gunakan Menu > Masuk HR terlebih dahulu.")
+        r = requests.get(BASE + "/account/jwt",
+                         headers={"X-Appwrite-Project": PROJECT, "X-Appwrite-Session": HR_SESSION["secret"]},
+                         timeout=30)
+        if r.status_code >= 400:
+            raise RuntimeError("Sesi HR kedaluwarsa; silakan masuk kembali (Menu > Masuk HR).")
+        HR_SESSION["jwt"] = r.json().get("jwt") or ""
+        HR_SESSION["jwt_at"] = time.monotonic()
+
+    def ensure_hr_jwt(self) -> bool:
+        try:
+            if not HR_SESSION.get("jwt") or time.monotonic() - HR_SESSION.get("jwt_at", 0) > 600:
+                self._refresh_jwt()
+            return bool(HR_SESSION.get("jwt"))
+        except RuntimeError:
+            return False
+
+    def hr_action(self, aksi: str, data: dict | None = None) -> dict:
+        """Jalankan aksi hr_* di Function dengan identitas sesi HR (bukan API key)."""
+        if not self.ensure_hr_jwt():
+            raise RuntimeError("Aksi ini perlu sesi HR. Gunakan Menu > Masuk HR (email + password).")
+        payload = {"body": json.dumps({"aksi": aksi, **(data or {})}), "async": False,
+                   "method": "POST", "path": "/"}
+        r = requests.post(BASE + "/functions/api/executions",
+                          headers={**self.h, "X-Appwrite-JWT": HR_SESSION["jwt"]},
+                          json=payload, timeout=90)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Function menolak aksi {aksi} (HTTP {r.status_code}).")
+        execution = r.json()
+        try:
+            body = json.loads(execution.get("responseBody") or "{}")
+        except Exception:
+            body = {}
+        if execution.get("responseStatusCode") not in (200, 201):
+            raise RuntimeError(body.get("error") or f"Aksi {aksi} gagal di server.")
+        return body
 
     def _req(self, m, path, **kw):
         r = requests.request(m, BASE + path, headers=self.h, timeout=45, **kw)
@@ -273,12 +357,19 @@ class AppwriteBackend:
     # ---- karyawan ----
 
     def employees(self):
+        # RD-05: cache 60 detik — pemberitahuan beruntun/push massal tidak lagi
+        # memuat seluruh tabel karyawan setiap kali.
+        now = time.monotonic()
+        if self._emp_cache is not None and now - self._emp_cache_at < self._emp_cache_ttl:
+            return self._emp_cache
         rows = self._rows(T)
         result = {r["$id"]: konversi(r) for r in rows}
         for uid, emp in result.items():
             if emp.get("status") == "invited" and emp.get("interviewResponse") == "cannot_attend":
                 key = "i" + hashlib.sha1(uid.encode()).hexdigest()[:31]
                 emp["interviewReason"] = self._dok_get(key).get("reason") or ""
+        self._emp_cache = result
+        self._emp_cache_at = now
         return result
 
     def _get(self, uid):
@@ -323,6 +414,7 @@ class AppwriteBackend:
             utama["ekstra"] = json.dumps(ekstra_obj, ensure_ascii=False)
 
         self._req("PATCH", f"{T}/{uid}", json={"data": utama})
+        self._emp_cache = None  # RD-05: invalidasi cache setelah perubahan profil
 
     def _employee_ref_and_data(self, uid):
         return None, self._get(uid)
@@ -417,6 +509,21 @@ class AppwriteBackend:
         return out[:limit]
 
     def delete_employee(self, uid):
+        # SD-06: pembersihan menyeluruh agar tidak ada berkas/perangkat yatim:
+        # foto absensi, foto KTP/wajah, registrasi FCM, lalu baris karyawan.
+        try:
+            rows_abs = self._rows(A, [json.dumps({"method": "equal", "attribute": "uid", "values": [str(uid)]})])
+            self.delete_photos([r.get("foto") for r in rows_abs if r.get("foto") and r.get("foto") != "-"])
+        except Exception:
+            pass
+        try:
+            for d in self._rows(self.FCM, [json.dumps({"method": "equal", "attribute": "uid", "values": [str(uid)]})]):
+                try:
+                    self._req("DELETE", f"{self.FCM}/{d.get('$id')}")
+                except Exception:
+                    pass
+        except Exception:
+            pass
         try:
             d = self._get(uid)
             for key in ("ktpPhoto", "masterPhoto"):
@@ -425,6 +532,7 @@ class AppwriteBackend:
                     self.delete_photos([fid])
         except Exception:
             pass
+        self._emp_cache = None
         self._req("DELETE", f"{T}/{uid}")
 
     # ---- dok / office ----
@@ -466,6 +574,94 @@ class AppwriteBackend:
         cur = self.office()
         cur.update(data or {})
         self._dok_put("office", cur)
+
+    # ---- Pusat Bantuan karyawan ----
+    def _help_docs(self, prefix):
+        if prefix == "hc":
+            index = self._dok_get("help_index")
+            ids = index.get("conversationIds", []) if isinstance(index, dict) else []
+        else:
+            ids = []
+        out = []
+        for rid in ids if isinstance(ids, list) else []:
+            if not isinstance(rid, str) or not rid.startswith(prefix):
+                continue
+            value = self._dok_get(rid)
+            if value:
+                value["_id"] = rid
+                out.append(value)
+        return out
+
+    def help_conversations(self):
+        rows = self._help_docs("hc")
+        return sorted(rows, key=lambda x: x.get("lastMessageAt") or "", reverse=True)
+
+    def help_messages(self, conversation_id):
+        cid = str(conversation_id or "")
+        if not cid.startswith("hc"):
+            raise ValueError("ID percakapan tidak valid.")
+        conv = self._dok_get(cid)
+        if not conv:
+            raise ValueError("Percakapan tidak ditemukan.")
+        rows = []
+        for mid in conv.get("messageIds", []):
+            if isinstance(mid, str) and mid.startswith("hm"):
+                value = self._dok_get(mid)
+                if value:
+                    value["_id"] = mid
+                    rows.append(value)
+        rows.sort(key=lambda x: x.get("createdAt") or "")
+        conv["unreadForHr"] = False
+        self._dok_put(cid, conv)
+        return rows
+
+    def help_reply(self, conversation_id, message):
+        cid, body = str(conversation_id or ""), str(message or "").strip()
+        if not cid.startswith("hc") or not body:
+            raise ValueError("Percakapan dan isi balasan wajib diisi.")
+        if len(body) > 4000:
+            raise ValueError("Balasan maksimal 4.000 karakter.")
+        conv = self._dok_get(cid)
+        if not conv:
+            raise ValueError("Percakapan tidak ditemukan.")
+        if conv.get("status") == "closed":
+            raise ValueError("Percakapan sudah ditutup.")
+        now = dt.datetime.now(WIB).isoformat(timespec="seconds")
+        actor = _hr_decision_audit()
+        mid = "hm" + secrets.token_hex(15)
+        self._dok_put(mid, {
+            "conversationId": cid, "senderUid": "hr-desktop", "senderRole": "hr",
+            "senderName": actor["reviewedBy"], "message": body, "createdAt": now,
+        })
+        conv.setdefault("messageIds", []).append(mid)
+        conv.update(updatedAt=now, lastMessageAt=now, lastSender="hr", unreadForEmployee=True,
+                    unreadForHr=False, messageCount=int(conv.get("messageCount") or 0) + 1,
+                    status="waiting_employee")
+        self._dok_put(cid, conv)
+        # Simpan sebagai pemberitahuan personal agar balasan muncul di tab Pemberitahuan APK,
+        # tidak hanya sebagai push yang dapat terlewat. Kategori disatukan dengan kanal pribadi HR/SP.
+        try:
+            self.send_notification(
+                "Balasan HR - " + str(conv.get("subject") or "Pusat Bantuan")[:90],
+                "HR telah membalas pesan Anda. Buka Pusat Bantuan untuk melihat balasan.",
+                str(conv.get("uid") or ""), "pesan_pribadi_hr")
+            push = getattr(self, "last_push_result", {"sent": 0, "failed": 0, "skipped": True, "reason": "Pemberitahuan tersimpan; push tidak tersedia."})
+        except Exception as exc:
+            self._audit_hr_action("help_reply_notification_failed", str(conv.get("uid") or ""), "", cid, {"error": str(exc)[:400]})
+            push = {"sent": 0, "failed": 0, "skipped": True, "reason": "Balasan tersimpan, tetapi pemberitahuan gagal: " + str(exc)[:180]}
+        self.last_help_push_result = push
+        return push
+
+    def help_set_status(self, conversation_id, status):
+        allowed = {"new", "processing", "waiting_employee", "waiting_hr", "closed"}
+        if status not in allowed:
+            raise ValueError("Status pesan tidak valid.")
+        cid = str(conversation_id or "")
+        conv = self._dok_get(cid) if cid.startswith("hc") else {}
+        if not conv:
+            raise ValueError("Percakapan tidak ditemukan.")
+        conv.update(status=status, updatedAt=dt.datetime.now(WIB).isoformat(timespec="seconds"))
+        self._dok_put(cid, conv)
 
     # ---- pemberitahuan personal dan surat peringatan ----
     P = f"/tablesdb/{DB}/tables/pemberitahuan/rows"
@@ -542,6 +738,20 @@ class AppwriteBackend:
             raise ValueError("Judul dan isi wajib diisi.")
         if len(judul) > 120 or len(isi) > 2000:
             raise ValueError("Judul maksimal 120 dan isi maksimal 2.000 karakter.")
+        # TS-03: dengan sesi HR, seluruh pengiriman (baris pemberitahuan + FCM v1)
+        # dikerjakan Function server-side; service-account FCM tidak perlu ada di
+        # PC HR. Jalankan langsung agar tidak membaca tabel karyawan dua kali.
+        if self.ensure_hr_jwt():
+            data = {"judul": judul, "isi": isi, "kategori": kategori}
+            if target_uid:
+                data["targetUids"] = [target_uid]
+            else:
+                data["targetAll"] = True
+            hasil = self.hr_action("hr_send_push", data)
+            push = hasil.get("push") or {}
+            self.last_push_result = {"sent": push.get("sent", 0), "failed": push.get("failed", 0),
+                                     "skipped": bool(push.get("skipped")), "reason": push.get("reason", "")}
+            return hasil.get("id") or "server"
         employees = self.employees()
         if target_uid and (target_uid not in employees or employees[target_uid].get("status") != "active"):
             raise ValueError("Penerima tidak ditemukan atau bukan karyawan aktif.")
@@ -685,10 +895,18 @@ class AppwriteBackend:
 
     # ---- absensi / rekap ----
 
-    def _absensi(self, date_from, date_to):
+    def first_attendance_date(self, uid):
+        rows = self._req("GET", A, params={"queries[]": [
+            json.dumps({"method": "equal", "attribute": "uid", "values": [uid]}),
+            json.dumps({"method": "orderAsc", "attribute": "tanggal"}),
+            json.dumps({"method": "limit", "values": [1]})]}).json().get("rows") or []
+        return rows[0].get("tanggal") if rows else None
+
+    def _absensi(self, date_from, date_to, uid=None):
+        own = [json.dumps({"method": "equal", "attribute": "uid", "values": [uid]})] if uid else []
         rows = self._rows(
             A,
-            [
+            own + [
                 json.dumps({"method": "greaterThanEqual", "attribute": "tanggal", "values": [date_from]}),
                 json.dumps({"method": "lessThanEqual", "attribute": "tanggal", "values": [date_to]}),
             ],
@@ -754,14 +972,29 @@ class AppwriteBackend:
                                "hrReason": str(hr_reason or "")[:512]})
         return result
 
-    def attendance(self, date_from, date_to):
+    def attendance(self, date_from, date_to, uid=None):
         hasil, off = {}, self.office()
         try:
-            correction_logs = self._rows(G, [json.dumps({"method": "equal", "attribute": "action", "values": ["attendance_correction_requested"]})])
+            queries = [json.dumps({"method": "equal", "attribute": "action", "values": ["attendance_correction_requested"]})]
+            if uid:
+                queries.append(json.dumps({"method": "equal", "attribute": "targetUid", "values": [uid]}))
+            correction_logs = self._rows(G, queries)
             correction_reviews = _Reviews(self, "attendance_correction_reviews").load([c.get("$id") for c in correction_logs])
         except Exception:
             correction_logs, correction_reviews = [], {}
-        for r in self._absensi(date_from, date_to):
+        # RD-05: peta koreksi disusun sekali O(k), bukan dipindai per baris
+        # absensi O(n x m). Kunci: (uid, tanggal, jenis).
+        approved_corrections = {}
+        for correction in correction_logs:
+            try:
+                cm = json.loads(correction.get("meta") or "{}")
+            except (ValueError, TypeError):
+                cm = {}
+            rv = correction_reviews.get(correction.get("$id"), {})
+            if rv.get("status") == "approved" and correction.get("targetUid"):
+                approved_corrections[(str(correction["targetUid"]), cm.get("date"), cm.get("type"))] = {
+                    "correctedTime": rv.get("correctedTime"), "rid": correction.get("$id")}
+        for r in self._absensi(date_from, date_to, uid):
             key = f"{r.get('uid')}_{r.get('tanggal')}"
             x = hasil.setdefault(
                 key,
@@ -775,6 +1008,17 @@ class AppwriteBackend:
                 "mockLocation": bool(r.get("mockLocation")),
                 "outsideRadius": bool(r.get("outsideRadius")),
                 "sessionId": r.get("sessionId") or "",
+                # Metadata verifikasi/lokasi berasal dari kolom info yang sudah
+                # digabungkan oleh _absensi(); teruskan ke tampilan dan audit HR.
+                "lat": r.get("lat"),
+                "lng": r.get("lng"),
+                "accuracy": r.get("accuracy"),
+                "distanceM": r.get("distanceM"),
+                "faceScore": r.get("faceScore"),
+                "spoofScore": r.get("spoofScore"),
+                "clientTime": r.get("clientTime"),
+                "deviceId": r.get("deviceId"),
+                "startSimilarity": r.get("startSimilarity"),
             }
             lat, lng = r.get("lat"), r.get("lng")
             if lat is not None and lng is not None:
@@ -789,20 +1033,16 @@ class AppwriteBackend:
                     e["distanceM"] = jarak_m(*map(float, str(r["lokasi"]).split(",")), off["lat"], off["lng"])
                 except Exception:
                     pass
-            try:
-                for correction in correction_logs:
-                    try: cm = json.loads(correction.get("meta") or "{}")
-                    except (ValueError, TypeError): cm = {}
-                    rv = correction_reviews.get(correction.get("$id"), {})
-                    if (correction.get("targetUid") == r.get("uid") and cm.get("date") == r.get("tanggal")
-                            and cm.get("type") == r.get("jenis") and rv.get("status") == "approved"):
-                        e["originalTs"] = e["ts"]
-                        e["ts"] = f"{r.get('tanggal')}T{rv.get('correctedTime')}:00+07:00"
-                        e["correctionStatus"] = "approved"
-                        e["correctionRequestId"] = correction.get("$id")
-                        break
-            except Exception:
-                pass
+            rv = approved_corrections.get((str(r.get("uid") or ""), r.get("tanggal"), r.get("jenis")))
+            if rv is not None:
+                corrected_ts = _waktu(f"{r.get('tanggal')}T{rv.get('correctedTime')}:00+07:00")
+                if corrected_ts is not None:
+                    # Jangan mengganti timestamp asli bila data koreksi
+                    # lama/rusak tidak dapat diparse.
+                    e["originalTs"] = e["ts"]
+                    e["ts"] = corrected_ts
+                    e["correctionStatus"] = "approved"
+                    e["correctionRequestId"] = rv.get("rid")
             if r.get("jenis") == "masuk":
                 e["status"] = r.get("statusKeterlambatan") or r.get("status") or ""
                 label = r.get("jadwalLabel") or r.get("jadwal") or "normal"
@@ -982,10 +1222,13 @@ class AppwriteBackend:
             )
         except Exception:
             return []
+        # _rows() sudah mengambil seluruh halaman Appwrite. Urutkan dari
+        # pengajuan terbaru agar antrean HR tidak tertutup data paling lama.
+        rows = sorted(rows, key=lambda x: str(x.get("$createdAt") or x.get("$updatedAt") or ""), reverse=True)
         reviews = _Reviews(self, "absence_reviews")
         out = []
-        reviews.load([r.get("$id") for r in rows[:limit]])
-        for r in rows[:limit]:
+        reviews.load([r.get("$id") for r in rows])
+        for r in rows:
             meta = {}
             try:
                 meta = json.loads(r.get("toValue") or r.get("meta") or "{}")
@@ -1005,19 +1248,44 @@ class AppwriteBackend:
                         "status": rev.get("status") or "pending",
                         "reason": (f"Jam {meta.get('fromTime')}-{meta.get('toTime')} · " if meta.get("fromTime") else "") + (meta.get("reason") or ""),
                         "category": meta.get("category") or "Tidak Masuk",
+                        # Data mesin cuti untuk dialog keputusan pemotongan HR (TS-04).
+                        "subReason": meta.get("subReason") or "",
+                        "otherReason": meta.get("otherReason") or "",
+                        "leave": meta.get("leave") if isinstance(meta.get("leave"), dict) else None,
                         "reviewedAt": rev.get("reviewedAt"),
+                        "deductFromSaldo": rev.get("deductFromSaldo"),
+                        "deductionDays": rev.get("deductionDays"),
                     },
                 )
             )
         return out
 
-    def update_absence_status(self, rid, status):
+    def update_absence_status(self, rid, status, deduction_days=None, deduct_from_saldo=None, hr_reason=""):
+        """Keputusan HR atas pengajuan cuti/izin.
+        Sesi HR aktif -> dieksekusi Function (hr_absence_review) sehingga identitas
+        HR tervalidasi server (SD-01) dan pemotongan dihitung server (TS-04).
+        Tanpa sesi -> tulis langsung (mode kompatibilitas) dengan identitas OS.
+        deduction_days / deduct_from_saldo = override kebijakan HR untuk kasus
+        kategori Lainnya dan kelebihan toleransi."""
         if status not in ("approved", "rejected"):
             raise ValueError("Status pengajuan tidak valid.")
+        data = {"requestId": rid, "decision": status,
+                "hrReason": str(hr_reason or "").strip()[:512]}
+        if deduction_days is not None:
+            try:
+                data["deductionDays"] = max(0.0, float(deduction_days))
+            except (TypeError, ValueError):
+                raise ValueError("Jumlah hari pemotongan tidak valid.")
+        if deduct_from_saldo is not None:
+            data["deductFromSaldo"] = bool(deduct_from_saldo)
+        if self.ensure_hr_jwt():
+            return self.hr_action("hr_absence_review", data)
+        # Mode kompatibilitas tanpa sesi (kunci read-only baru tidak dapat menulis):
         reviews = _Reviews(self, "absence_reviews")
-        reviews.set(rid, {"status": status, **_hr_decision_audit()})
-        # Pastikan keputusan benar-benar terbaca kembali dari Appwrite sebelum UI
-        # menghapus item dari antrean persetujuan.
+        payload = {"status": status, "deductionDays": data.get("deductionDays"),
+                   "deductFromSaldo": data.get("deductFromSaldo"), "hrReason": data["hrReason"],
+                   **_hr_decision_audit()}
+        reviews.set(rid, payload)
         verified = _Reviews(self, "absence_reviews").get(str(rid)) or {}
         if str(verified.get("status") or "").lower() != status:
             raise RuntimeError("Keputusan izin belum tersimpan/terbaca di Appwrite. Daftar tidak diubah.")
@@ -1030,8 +1298,10 @@ class AppwriteBackend:
             rows = self._rows(L)
         except Exception:
             return []
+        # _rows() mengambil semua halaman; prioritaskan lembur yang paling baru.
+        rows = sorted(rows, key=lambda x: str(x.get("$createdAt") or x.get("$updatedAt") or ""), reverse=True)
         out = []
-        for r in rows[:limit]:
+        for r in rows:
             d = {k: v for k, v in r.items() if not str(k).startswith("$")}
             d["_id"] = r["$id"]
             d["id"] = r["$id"]
@@ -1076,10 +1346,49 @@ class AppwriteBackend:
         return "completed_hr_confirmed"
 
     def team_verifications(self, date):
-        return {}
+        """RD-06: bukan lagi rintisan kosong — status persetujuan lembur tim
+        per pengajuan pada tanggal tertentu (mandor/mandiri/HR)."""
+        try:
+            rows = self._rows(L, [json.dumps({"method": "equal", "attribute": "tanggal", "values": [str(date)]})])
+        except Exception:
+            return {}
+        out = {}
+        for r in rows:
+            out[r.get("$id")] = {
+                "status": str(r.get("status") or ""),
+                "approvedBy": r.get("approvedBy") or "",
+                "isMandiri": bool(r.get("isMandiri")),
+                "teamGroupKey": r.get("teamGroupKey") or "",
+            }
+        return out
 
     def cleanup_rejections(self, now=None):
-        return 0
+        """RD-06: benar-benar membersihkan dok penolakan pendaftar yang sudah
+        melewati masa retensi () di tabel dok."""
+        now = now or dt.datetime.now(dt.timezone.utc)
+        removed = 0
+        for row in self._rows(D):
+            rid = str(row.get("$id") or "")
+            if not (rid.startswith("r") and len(rid) == 32):
+                continue
+            try:
+                payload = json.loads(row.get("payload") or "{}")
+            except (ValueError, TypeError):
+                continue
+            if payload.get("status") != "rejected":
+                continue
+            expires = payload.get("expiresAt") or ""
+            try:
+                expired = dt.datetime.fromisoformat(expires.replace("Z", "+00:00")) <= now
+            except (TypeError, ValueError):
+                continue
+            if expired:
+                try:
+                    self._req("DELETE", f"{D}/{rid}")
+                    removed += 1
+                except Exception:
+                    pass
+        return removed
 
     # ---- rekrutmen ----
 
@@ -1191,38 +1500,15 @@ class AppwriteBackend:
 
 
     def import_official_holidays_2027(self):
-        # SKB 3 Menteri: 1205/2026, 3/2026, dan 2/2026.
-        rows = [
-            ("2026-12-24", "Cuti Bersama Natal", "joint_leave"),
-            ("2026-12-25", "Hari Raya Natal", "national"),
-            ("2027-01-01", "Tahun Baru 2027 Masehi", "national"),
-            ("2027-01-05", "Isra Mikraj Nabi Muhammad SAW 1448 H", "national"),
-            ("2027-02-06", "Tahun Baru Imlek 2578 Kongzili", "national"),
-            ("2027-03-08", "Hari Suci Nyepi (Tahun Baru Saka 1949)", "national"),
-            ("2027-03-10", "Idulfitri 1448 Hijriah", "national"),
-            ("2027-03-11", "Idulfitri 1448 Hijriah", "national"),
-            ("2027-03-26", "Wafat Yesus Kristus", "national"),
-            ("2027-03-28", "Kebangkitan Yesus Kristus (Paskah)", "national"),
-            ("2027-05-01", "Hari Buruh Internasional", "national"),
-            ("2027-05-06", "Kenaikan Yesus Kristus", "national"),
-            ("2027-05-17", "Iduladha 1448 Hijriah", "national"),
-            ("2027-05-20", "Hari Raya Waisak 2571 BE", "national"),
-            ("2027-06-01", "Hari Lahir Pancasila", "national"),
-            ("2027-06-06", "1 Muharam Tahun Baru Islam 1449 H", "national"),
-            ("2027-08-15", "Maulid Nabi Muhammad SAW", "national"),
-            ("2027-08-17", "Proklamasi Kemerdekaan RI", "national"),
-            ("2027-12-25", "Kelahiran Yesus Kristus (Natal)", "national"),
-            ("2027-12-26", "Isra Mikraj Nabi Muhammad SAW 1449 H", "national"),
-            ("2027-02-05", "Cuti Bersama Tahun Baru Imlek", "joint_leave"),
-            ("2027-03-09", "Cuti Bersama Idulfitri 1448 H", "joint_leave"),
-            ("2027-03-12", "Cuti Bersama Idulfitri 1448 H", "joint_leave"),
-            ("2027-03-15", "Cuti Bersama Idulfitri 1448 H", "joint_leave"),
-            ("2027-03-25", "Cuti Bersama Wafat Yesus Kristus", "joint_leave"),
-            ("2027-05-18", "Cuti Bersama Iduladha 1448 H", "joint_leave"),
-            ("2027-05-19", "Cuti Bersama Hari Raya Waisak", "joint_leave"),
-            ("2027-12-24", "Cuti Bersama Natal", "joint_leave"),
-        ]
-        for date_value, name, kind in rows:
-            self.save_holiday(date_value, name, kind, "SKB 3 Menteri 1205/2026, 3/2026, 2/2026")
+        # RD-07: daftar libur 2027 dipindahkan ke berkas data/holidays_2027.json
+        # agar mudah diperbarui tanpa menyentuh kode. Nomor SKB tetap dicatat di
+        # berkas; verifikasi ulang SKB 3 Menteri sebelum dipublikasikan tetap
+        # menjadi tanggung jawab HR (tanggal Hijriah dapat bergeser).
+        data_path = os.path.join(base_dir(), "data", "holidays_2027.json")
+        with open(data_path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        rows = payload.get("rows") or []
+        for row in rows:
+            self.save_holiday(row["tanggal"], row["name"], row["jenis"], payload.get("source", "SKB 3 Menteri"))
         return len(rows)
 

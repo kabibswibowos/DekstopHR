@@ -4,6 +4,8 @@ import re
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from leave_engine import hitung_cuti, normalize_sub  # mesin cuti tunggal (TS-04)
+
 WIB = ZoneInfo("Asia/Jakarta")
 DEFAULT_OFFICE = {
     "lat": -7.050674,
@@ -25,7 +27,15 @@ LIFECYCLE_STATUSES = ("pending", "invited", "face_ready", "active", "leave", "in
 
 
 def to_wib(ts):
-    if ts is None:
+    """Normalize datetime or ISO-8601 text to an aware WIB datetime."""
+    if ts is None or ts == "":
+        return None
+    if isinstance(ts, str):
+        try:
+            ts = dt.datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(ts, dt.datetime):
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=dt.timezone.utc)
@@ -53,16 +63,32 @@ def entry_flags(entry, office, tolerance_s=120):
         return []
     flags = []
     ts, ct = entry.get("ts"), entry.get("clientTime")
-    if ts is not None and ct:
-        server_ms = to_wib(ts).timestamp() * 1000
-        if abs(server_ms - ct) > tolerance_s * 1000:
+    parsed_ts = to_wib(ts)
+    try:
+        client_ms = float(ct) if ct not in (None, "") else None
+    except (TypeError, ValueError):
+        client_ms = None
+    if parsed_ts is not None and client_ms is not None:
+        server_ms = parsed_ts.timestamp() * 1000
+        if abs(server_ms - client_ms) > tolerance_s * 1000:
             flags.append("jam HP tidak sinkron")
-    if (entry.get("faceScore") or 1) < office["faceThreshold"]:
-        flags.append("kecocokan wajah rendah")
-    if (entry.get("spoofScore") or 0) > office["spoofThreshold"]:
-        flags.append("dicurigai spoof")
-    if (entry.get("distanceM") or 0) > office["radiusM"]:
-        flags.append("di luar radius")
+    face_score = entry.get("faceScore")
+    spoof_score = entry.get("spoofScore")
+    try:
+        if face_score is not None and float(face_score) < office["faceThreshold"]:
+            flags.append("kecocokan wajah rendah")
+    except (TypeError, ValueError):
+        pass
+    try:
+        if spoof_score is not None and float(spoof_score) > office["spoofThreshold"]:
+            flags.append("dicurigai spoof")
+    except (TypeError, ValueError):
+        pass
+    try:
+        if entry.get("distanceM") is not None and float(entry["distanceM"]) > office["radiusM"]:
+            flags.append("di luar radius")
+    except (TypeError, ValueError):
+        pass
     return flags
 
 
@@ -88,11 +114,13 @@ def _parse_iso_date(val):
 
 
 def leave_deduction_for_request(req: dict, holidays: set[str] | None = None) -> tuple[int, list[str]]:
-    """Hitung potongan cuti untuk 1 pengajuan cuti/tidak masuk.
-    - Hari Minggu (weekday == 6): tidak boleh diambil (dicatat peringatan).
-    - Hari Senin (0), Sabtu (5), atau tanggal merah: potongan 3 per tanggal.
-    - Hari Selasa-Jumat normal: potongan 1 per tanggal.
-    - Minggu tidak dipotong dan menghasilkan catatan peringatan.
+    """TS-04: CERMIN mesin cuti server. Seluruh aturan potongan cuti delegasikan
+    penuh ke leave_engine.py (salinan identik dengan Function API) sehingga
+    perhitungan Desktop HR selalu identik dengan server:
+    - menempel tanggal merah/Minggu -> 3 hari; Selasa-Jumat non-merah -> 1 hari;
+    - toleransi khusus (menikah 3, keluarga meninggal 2, opname/bencana tanpa
+      batas); kelebihan & Lainnya -> menunggu kebijakan HR.
+    Return: (hari_yang_pasti_dipotong, catatan_penjelasan).
     """
     holidays = holidays or set()
     category = str(req.get("category") or "").strip().lower()
@@ -102,30 +130,16 @@ def leave_deduction_for_request(req: dict, holidays: set[str] | None = None) -> 
     start = _parse_iso_date(req.get("startDate") or req.get("date"))
     end = _parse_iso_date(req.get("endDate") or req.get("date") or start)
     if not start:
-        return 1, []
+        return 1, ["Tanggal tidak terbaca; diasumsikan 1 hari."]
     if not end or end < start:
         end = start
 
-    notes = []
-    deduction = 0
-
-    cur = start
-    while cur <= end:
-        iso = cur.isoformat()
-        wd = cur.weekday()  # 0=Senin, 5=Sabtu, 6=Minggu
-        is_holiday = iso in holidays
-        if wd == 6:
-            notes.append(f"Minggu ({iso}) tidak boleh cuti")
-        elif wd in (0, 5) or is_holiday:
-            label = "Tanggal merah" if is_holiday else ("Senin" if wd == 0 else "Sabtu")
-            deduction += 3
-            notes.append(f"{label} ({iso}) -> potong 3")
-        else:
-            deduction += 1
-            notes.append(f"Hari kerja ({iso}) -> potong 1")
-        cur += dt.timedelta(days=1)
-
-    return deduction, notes
+    sub = normalize_sub(req.get("subReason") or (None if "tidak masuk" in category else category))
+    hasil = hitung_cuti(start, end, sub, set(holidays))
+    notes = [hasil["explanation"]]
+    if hasil["pendingDays"]:
+        notes.append(f"{hasil['pendingDays']} hari menunggu kebijakan HR (belum memotong saldo).")
+    return int(hasil["deductionDays"]), notes
 
 
 def calculate_employee_leave_balance(
@@ -159,6 +173,13 @@ def calculate_employee_leave_balance(
             continue
         scoped = dict(req, startDate=clipped_start.isoformat(), endDate=clipped_end.isoformat())
         ded, notes = leave_deduction_for_request(scoped, holidays=holidays)
+        # Keputusan HR mengalahkan hitungan otomatis (sama dengan server).
+        if status == "approved":
+            if req.get("deductFromSaldo") is False:
+                ded = 0
+            elif req.get("deductionDays") is not None:
+                value = max(0.0, float(req["deductionDays"]))
+                ded = int(value) if value.is_integer() else value
         if status == "approved":
             used_approved += ded
         elif status == "pending":
@@ -252,3 +273,23 @@ def attendance_gate(current_time, has_late_permission=False, expected_time=None)
     if minute <= start + 30:
         return "blocked"
     return "late_permission_required"
+
+
+def hitung_alpa(year, today, start_date, work_days, holidays, attended, excused, inactive=()):
+    """Tanggal hari kerja tanpa absen masuk dan tanpa izin/cuti disetujui, sampai kemarin.
+
+    attended: set "YYYY-MM-DD"; excused: set date; inactive: [(dari, sampai_eksklusif)].
+    """
+    if not start_date:
+        return []
+    day = max(start_date, dt.date(year, 1, 1))
+    last = min(today - dt.timedelta(days=1), dt.date(year, 12, 31))
+    result = []
+    while day <= last:
+        iso = day.isoformat()
+        workday = day.isoweekday() in work_days if work_days else day.isoweekday() != 7
+        if (workday and iso not in holidays and iso not in attended and day not in excused
+                and not any(a <= day < b for a, b in inactive)):
+            result.append(iso)
+        day += dt.timedelta(days=1)
+    return result

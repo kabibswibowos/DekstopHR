@@ -25,7 +25,7 @@ class StatusSistemDialog(QDialog):
         super().__init__(parent)
         self.backend = backend
         self.worker = None
-        self.setWindowTitle("Status Sistem Belgindo Attend")
+        self.setWindowTitle("Status Sistem Portal BR")
         self.resize(760, 430)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Pemeriksaan koneksi dilakukan langsung dari PC HR. Status FCM hanya memeriksa konfigurasi lokal; pengiriman nyata diuji saat notifikasi dikirim."))

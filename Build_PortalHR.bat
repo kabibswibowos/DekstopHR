@@ -1,6 +1,7 @@
 @echo off
 cd /d "%~dp0"
-py -m pip install PySide6 requests pyinstaller || goto gagal
+rem RD-08: versi dependensi dipin agar build konsisten antar waktu.
+py -m pip install "PySide6==6.8.1" "requests==2.32.3" "pyinstaller==6.11.1" || goto gagal
 if exist requirements-fcm.txt py -m pip install -r requirements-fcm.txt || goto gagal
 py -m PyInstaller --noconfirm --clean --windowed --name PortalHR --icon portal_hr.ico app_qt.py || goto gagal
 if exist apikey.txt copy /y apikey.txt dist\PortalHR\ >nul
