@@ -2,15 +2,9 @@
 import datetime as dt
 import re
 from urllib.parse import quote
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
-# Asia/Jakarta selalu UTC+07:00 dan tidak menerapkan daylight saving time.
-# Gunakan database IANA jika tersedia; fallback fixed-offset menjaga aplikasi
-# Desktop tetap berjalan pada paket Windows yang tidak membawa tzdata.
-try:
-    WIB = ZoneInfo("Asia/Jakarta")
-except (ZoneInfoNotFoundError, ModuleNotFoundError):
-    WIB = dt.timezone(dt.timedelta(hours=7), name="WIB")
+WIB = ZoneInfo("Asia/Jakarta")
 DEFAULT_OFFICE = {
     "lat": -7.050674,
     "lng": 110.632633,
@@ -27,7 +21,7 @@ BASE_REMAINING_LEAVE = ANNUAL_LEAVE_QUOTA - LEBARAN_LEAVE_DEDUCTION  # 6
 
 REJECTION_RETENTION_DAYS = 30
 FACE_ENROLLMENT_HOURS = 2
-LIFECYCLE_STATUSES = ("pending", "invited", "face_ready", "active", "inactive")
+LIFECYCLE_STATUSES = ("pending", "invited", "face_ready", "active", "leave", "inactive", "terminated")
 
 
 def to_wib(ts):
@@ -96,8 +90,9 @@ def _parse_iso_date(val):
 def leave_deduction_for_request(req: dict, holidays: set[str] | None = None) -> tuple[int, list[str]]:
     """Hitung potongan cuti untuk 1 pengajuan cuti/tidak masuk.
     - Hari Minggu (weekday == 6): tidak boleh diambil (dicatat peringatan).
-    - Hari Senin (0), Sabtu (5), atau tanggal merah: potongan 3.
-    - Hari Selasa-Jumat normal: potongan 1 per hari.
+    - Hari Senin (0), Sabtu (5), atau tanggal merah: potongan 3 per tanggal.
+    - Hari Selasa-Jumat normal: potongan 1 per tanggal.
+    - Minggu tidak dipotong dan menghasilkan catatan peringatan.
     """
     holidays = holidays or set()
     category = str(req.get("category") or "").strip().lower()
@@ -112,8 +107,7 @@ def leave_deduction_for_request(req: dict, holidays: set[str] | None = None) -> 
         end = start
 
     notes = []
-    regular_days = 0
-    has_special_day = False
+    deduction = 0
 
     cur = start
     while cur <= end:
@@ -123,14 +117,14 @@ def leave_deduction_for_request(req: dict, holidays: set[str] | None = None) -> 
         if wd == 6:
             notes.append(f"Minggu ({iso}) tidak boleh cuti")
         elif wd in (0, 5) or is_holiday:
-            has_special_day = True
             label = "Tanggal merah" if is_holiday else ("Senin" if wd == 0 else "Sabtu")
+            deduction += 3
             notes.append(f"{label} ({iso}) -> potong 3")
         else:
-            regular_days += 1
+            deduction += 1
+            notes.append(f"Hari kerja ({iso}) -> potong 1")
         cur += dt.timedelta(days=1)
 
-    deduction = regular_days + (3 if has_special_day else 0)
     return deduction, notes
 
 

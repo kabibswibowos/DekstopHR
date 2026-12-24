@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import unicodedata
 import sys
@@ -130,6 +131,41 @@ def _hr_decision_audit():
             "reviewHost": socket.gethostname()[:128], "reviewedAt": _iso()}
 
 
+class _Reviews:
+    """Keputusan HR: satu baris `dok` per pengajuan (sama dengan Function api)."""
+    def __init__(self, be, kind):
+        self.be, self.kind, self.cache, self.old = be, kind, {}, None
+
+    def _row_id(self, rid):
+        return "v" + hashlib.sha1(f"{self.kind}|{rid}".encode()).hexdigest()[:31]
+
+    def load(self, ids):
+        need = {self._row_id(r): str(r) for r in ids if r and str(r) not in self.cache}
+        if not need:
+            return self
+        if self.old is None:
+            self.old = self.be._dok_get(self.kind)
+        keys = list(need)
+        for i in range(0, len(keys), 100):
+            part = keys[i:i + 100]
+            rows = self.be._rows(D, [json.dumps({"method": "equal", "attribute": "$id", "values": part})])
+            found = {x.get("$id"): json.loads(x.get("payload") or "{}") for x in rows}
+            for key in part:
+                self.cache[need[key]] = found.get(key) or self.old.get(need[key])
+        return self
+
+    def get(self, rid, default=None):
+        self.load([rid])
+        return self.cache.get(str(rid)) or default
+
+    def __contains__(self, rid):
+        return self.get(rid) is not None
+
+    def set(self, rid, value):
+        self.be._dok_put(self._row_id(rid), value)
+        self.cache.pop(str(rid), None)
+
+
 class AppwriteBackend:
     def __init__(self, folder=None):
         p = os.path.join(folder or base_dir(), "apikey.txt")
@@ -168,11 +204,82 @@ class AppwriteBackend:
                 return hasil
             off += limit
 
+    def system_status(self):
+        """Probe Appwrite API, database, deployed Function, Storage, and local FCM setup."""
+        import time
+        result = {"checked_at": dt.datetime.now(WIB).isoformat(timespec="seconds"), "items": []}
+
+        def add(label, fn):
+            started = time.monotonic()
+            try:
+                detail = fn() or "Respons normal"
+                result["items"].append({"name": label, "status": "OK", "detail": str(detail),
+                                        "latency_ms": round((time.monotonic() - started) * 1000)})
+            except Exception as exc:
+                result["items"].append({"name": label, "status": "GAGAL", "detail": str(exc)[:180],
+                                        "latency_ms": round((time.monotonic() - started) * 1000)})
+
+        def appwrite_api():
+            r = requests.get(BASE + "/health", headers=self.h, timeout=8)
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            return "Endpoint Appwrite merespons."
+
+        def database():
+            q = [json.dumps({"method": "limit", "values": [1]})]
+            r = requests.get(BASE + f"/tablesdb/{DB}/tables/karyawan/rows",
+                             headers=self.h, params={"queries[]": q}, timeout=8)
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            return "Tabel karyawan dapat dibaca."
+
+        def function_api():
+            payload = {"body": json.dumps({"aksi": "health"}), "async": False,
+                       "method": "POST", "path": "/"}
+            r = requests.post(BASE + "/functions/api/executions", headers=self.h,
+                              json=payload, timeout=15)
+            if r.status_code >= 400:
+                raise RuntimeError(f"Tidak dapat menjalankan Function (HTTP {r.status_code}); periksa scope Functions pada API key.")
+            execution = r.json()
+            try:
+                body = json.loads(execution.get("responseBody") or "{}")
+            except Exception:
+                body = {}
+            if execution.get("responseStatusCode") != 200 or not body.get("ok"):
+                raise RuntimeError("Function merespons tetapi probe health tidak berhasil.")
+            return "Function api aktif; database probe berhasil."
+
+        def storage():
+            r = requests.get(BASE + f"/storage/buckets/{BUCKET}/files",
+                             headers=self.h, params={"queries[]": [json.dumps({"method": "limit", "values": [1]})]}, timeout=8)
+            if r.status_code >= 400:
+                raise RuntimeError(f"Bucket Storage tidak dapat diperiksa (HTTP {r.status_code}).")
+            return "Bucket berkas dapat diakses."
+
+        add("Appwrite API", appwrite_api)
+        add("Database TablesDB", database)
+        add("Function API", function_api)
+        add("Storage berkas", storage)
+        credential_path = (os.getenv("BELGINDO_FCM_SERVICE_ACCOUNT") or
+                           os.path.join(base_dir(), "fcm-service-account.json"))
+        if os.path.isfile(credential_path):
+            result["items"].append({"name": "FCM Desktop", "status": "TERKONFIGURASI",
+                                    "detail": "File service-account tersedia; pengiriman nyata diverifikasi saat push.", "latency_ms": 0})
+        else:
+            result["items"].append({"name": "FCM Desktop", "status": "BELUM DIATUR",
+                                    "detail": "Service-account FCM belum tersedia pada PC HR.", "latency_ms": 0})
+        return result
+
     # ---- karyawan ----
 
     def employees(self):
         rows = self._rows(T)
-        return {r["$id"]: konversi(r) for r in rows}
+        result = {r["$id"]: konversi(r) for r in rows}
+        for uid, emp in result.items():
+            if emp.get("status") == "invited" and emp.get("interviewResponse") == "cannot_attend":
+                key = "i" + hashlib.sha1(uid.encode()).hexdigest()[:31]
+                emp["interviewReason"] = self._dok_get(key).get("reason") or ""
+        return result
 
     def _get(self, uid):
         try:
@@ -240,6 +347,75 @@ class AppwriteBackend:
                     raise ValueError(f"Bagian ini sudah memiliki koordinator: {o.get('name') or u}.")
         self._patch(uid, {**fields, "isCoordinator": bool(is_coordinator), "teamGroupKey": grup(baru)[0]})
 
+    def change_employee_lifecycle(self, uid, new_status, reason, effective_date=None, consent_note=""):
+        """Ubah status masa kerja tanpa menghapus profil, absensi, atau dokumen historis."""
+        allowed = {"active", "leave", "inactive", "terminated"}
+        if new_status not in allowed:
+            raise ValueError("Status siklus karyawan tidak valid.")
+        reason = str(reason or "").strip()
+        if not reason:
+            raise ValueError("Alasan perubahan status wajib diisi.")
+        if len(reason) > 256:
+            raise ValueError("Alasan maksimal 256 karakter.")
+        d = self._get(uid)
+        old_status = str(d.get("status") or "active")
+        if old_status in ("pending", "invited", "face_ready"):
+            raise ValueError("Pendaftar harus diproses melalui alur rekrutmen.")
+        if old_status == "terminated":
+            raise ValueError("Karyawan yang sudah keluar tidak dapat diaktifkan kembali dari menu ini.")
+        if old_status == new_status:
+            raise ValueError("Status karyawan tidak berubah.")
+        effective = str(effective_date or dt.datetime.now(WIB).date().isoformat())
+        try:
+            dt.date.fromisoformat(effective)
+        except ValueError as exc:
+            raise ValueError("Tanggal berlaku harus YYYY-MM-DD.") from exc
+        stamp = _iso()
+        fields = {"status": new_status, "lifecycleEffectiveDate": effective,
+                  "lifecycleReason": reason, "lifecycleUpdatedAt": stamp,
+                  "lifecyclePreviousStatus": old_status}
+        if new_status == "terminated":
+            fields["isCoordinator"] = False
+            fields["deviceId"] = ""
+        self._patch(uid, fields)
+        audit_id = "lc" + hashlib.sha256(f"{uid}|{stamp}|{old_status}|{new_status}".encode()).hexdigest()[:30]
+        actor = (os.getenv("BELGINDO_HR_OPERATOR") or getpass.getuser() or "unknown")[:128]
+        audit = {"actor": actor[:40], "actorName": actor, "action": "employee_lifecycle_change",
+                 "targetUid": uid, "fromValue": old_status, "toValue": new_status, "at": stamp,
+                 "meta": json.dumps({"reason": reason, "effectiveDate": effective,
+                                     "employeeConsent": str(consent_note or "")[:256]}, ensure_ascii=False)[:1000]}
+        self._req("POST", G, json={"rowId": audit_id, "data": audit, "permissions": []})
+        return {**fields, "auditId": audit_id}
+
+    def employee_lifecycle_history(self, uid, limit=100):
+        """Ambil riwayat perubahan status karyawan dari audit log, terbaru lebih dulu."""
+        rows = self._rows(
+            G,
+            [
+                json.dumps({"method": "equal", "attribute": "action", "values": ["employee_lifecycle_change"]}),
+                json.dumps({"method": "equal", "attribute": "targetUid", "values": [str(uid)]}),
+            ],
+            limit=min(max(int(limit), 1), 100),
+        )
+        out = []
+        for row in rows:
+            meta = {}
+            try:
+                meta = json.loads(row.get("meta") or "{}")
+            except Exception:
+                pass
+            out.append({
+                "from": row.get("fromValue") or "—",
+                "to": row.get("toValue") or "—",
+                "at": row.get("at") or "",
+                "actor": row.get("actorName") or row.get("actor") or "—",
+                "reason": meta.get("reason") or "—",
+                "effectiveDate": meta.get("effectiveDate") or "",
+                "employeeConsent": meta.get("employeeConsent") or "",
+            })
+        out.sort(key=lambda x: x.get("at") or "", reverse=True)
+        return out[:limit]
+
     def delete_employee(self, uid):
         try:
             d = self._get(uid)
@@ -291,21 +467,180 @@ class AppwriteBackend:
         cur.update(data or {})
         self._dok_put("office", cur)
 
-    # ---- pemberitahuan ----
+    # ---- pemberitahuan personal dan surat peringatan ----
     P = f"/tablesdb/{DB}/tables/pemberitahuan/rows"
+    NB = f"/tablesdb/{DB}/tables/notifikasi_baca/rows"
+    SP = f"/tablesdb/{DB}/tables/surat_peringatan/rows"
 
     def notifications(self):
-        return sorted(self._rows(self.P), key=lambda r: r.get("waktu") or "", reverse=True)
+        rows = self._rows(self.P)
+        return sorted(rows, key=lambda r: r.get("waktu") or "", reverse=True)
 
-    def send_notification(self, judul, isi):
-        judul, isi = judul.strip(), isi.strip()
+    FCM = f"/tablesdb/{DB}/tables/fcm_devices/rows"
+
+    def _send_fcm_notification(self, judul, isi, target_uid="", kategori="umum", notification_id=""):
+        """Kirim push opsional dari HR Desktop; kredensial hanya di PC admin, tidak di APK."""
+        credential_path = (os.getenv("BELGINDO_FCM_SERVICE_ACCOUNT") or
+                           os.path.join(base_dir(), "fcm-service-account.json"))
+        if not os.path.isfile(credential_path):
+            return {"sent": 0, "failed": 0, "skipped": True, "reason": "FCM service-account belum dikonfigurasi."}
+        try:
+            from google.oauth2 import service_account
+            from google.auth.transport.requests import Request
+            credentials = service_account.Credentials.from_service_account_file(
+                credential_path, scopes=["https://www.googleapis.com/auth/firebase.messaging"])
+            credentials.refresh(Request())
+            project_id = getattr(credentials, "project_id", None)
+            if not project_id:
+                raise RuntimeError("project_id tidak ada pada service-account FCM.")
+        except Exception as exc:
+            return {"sent": 0, "failed": 0, "skipped": True, "reason": str(exc)[:240]}
+
+        employees = self.employees()
+        try:
+            devices = self._rows(self.FCM)
+        except Exception as exc:
+            return {"sent": 0, "failed": 0, "skipped": True,
+                    "reason": "Tabel registrasi FCM belum tersedia atau tidak dapat dibaca: " + str(exc)[:160]}
+        targets = []
+        for raw in devices:
+            value = raw.get("data", raw)
+            uid = str(value.get("uid") or "")
+            if not value.get("active") or not value.get("token"):
+                continue
+            if target_uid and uid != target_uid:
+                continue
+            if uid not in employees or employees[uid].get("status") != "active":
+                continue
+            targets.append((raw.get("$id"), str(value.get("token"))))
+
+        sent = failed = 0
+        url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+        headers = {"Authorization": f"Bearer {credentials.token}", "Content-Type": "application/json"}
+        for row_id, token in targets:
+            payload = {"message": {"token": token,
+                "notification": {"title": str(judul)[:120], "body": str(isi)[:1000]},
+                "data": {"category": str(kategori)[:24], "notificationId": str(notification_id)[:40]}}}
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=12)
+                if response.status_code in (200, 201):
+                    sent += 1
+                else:
+                    failed += 1
+                    # Token invalid/expired: nonaktifkan tanpa menghapus riwayat perangkat.
+                    detail = response.text[:1000]
+                    if "UNREGISTERED" in detail or "registration-token-not-registered" in detail:
+                        if row_id:
+                            self._req("PATCH", f"{self.FCM}/{row_id}", json={"data": {"active": False, "updatedAt": _iso()}})
+            except Exception:
+                failed += 1
+        return {"sent": sent, "failed": failed, "skipped": False, "reason": ""}
+
+    def send_notification(self, judul, isi, target_uid="", kategori="umum"):
+        judul, isi = str(judul or "").strip(), str(isi or "").strip()
         if not judul or not isi:
             raise ValueError("Judul dan isi wajib diisi.")
-        data = {"judul": judul[:120], "isi": isi[:2000], "waktu": dt.datetime.now(WIB).isoformat(timespec="seconds")}
-        self._req("POST", self.P, json={"rowId": "n" + os.urandom(12).hex(), "data": data})
+        if len(judul) > 120 or len(isi) > 2000:
+            raise ValueError("Judul maksimal 120 dan isi maksimal 2.000 karakter.")
+        employees = self.employees()
+        if target_uid and (target_uid not in employees or employees[target_uid].get("status") != "active"):
+            raise ValueError("Penerima tidak ditemukan atau bukan karyawan aktif.")
+        actor = _hr_decision_audit()
+        now = dt.datetime.now(WIB).isoformat(timespec="seconds")
+        rid = "n" + secrets.token_hex(15)
+        data = {"judul": judul, "isi": isi, "waktu": now, "targetUid": target_uid,
+                "kategori": kategori[:24], "status": "published", "createdBy": actor["reviewedBy"],
+                "createdByName": actor["reviewedBy"], "archivedAt": ""}
+        self._req("POST", self.P, json={"rowId": rid, "data": data, "permissions": []})
+        self._audit_hr_action("notification_published", target_uid, "", rid,
+                              {"judul": judul, "kategori": kategori, "reviewSource": actor["reviewSource"]})
+        push = self._send_fcm_notification(judul, isi, target_uid, kategori, rid)
+        self.last_push_result = push
+        if not push.get("skipped") and push.get("failed"):
+            self._audit_hr_action("push_delivery_partial_failure", target_uid, "", rid,
+                                  {"notificationId": rid, "sent": push.get("sent", 0), "failed": push.get("failed", 0)})
+        return rid
 
     def delete_notification(self, row_id):
-        self._req("DELETE", f"{self.P}/{row_id}")
+        # Tombstone, bukan hapus fisik: riwayat tetap dapat diaudit.
+        row = self._req("GET", f"{self.P}/{row_id}").json()
+        data = row.get("data", row)
+        if data.get("archivedAt"):
+            return
+        now = dt.datetime.now(WIB).isoformat(timespec="seconds")
+        self._req("PATCH", f"{self.P}/{row_id}", json={"data": {"status": "archived", "archivedAt": now}})
+        self._audit_hr_action("notification_archived", data.get("targetUid", ""), "published", "archived",
+                              {"notificationId": row_id, "judul": data.get("judul", "")})
+
+    def _audit_hr_action(self, action, target_uid, before, after, meta):
+        actor = _hr_decision_audit()
+        rid = "a" + secrets.token_hex(15)
+        payload = {"actor": actor["reviewedBy"][:40], "actorName": actor["reviewedBy"][:128],
+                   "action": action[:64], "targetUid": str(target_uid or "")[:40],
+                   "fromValue": str(before or "")[:256], "toValue": str(after or "")[:256],
+                   "at": _iso(), "meta": json.dumps({**meta, **actor}, ensure_ascii=False)[:1000]}
+        self._req("POST", G, json={"rowId": rid, "data": payload, "permissions": []})
+        return rid
+
+    def warning_letters(self, uid=None):
+        rows = self._rows(self.SP)
+        if uid:
+            rows = [r for r in rows if r.get("uid") == uid]
+        return sorted(rows, key=lambda r: r.get("tanggalTerbit") or "", reverse=True)
+
+    def issue_warning_letter(self, uid, jenis, nomor, tanggal, alasan, keterangan=""):
+        jenis = str(jenis or "").upper().strip()
+        nomor, alasan = str(nomor or "").strip(), str(alasan or "").strip()
+        keterangan = str(keterangan or "").strip()
+        if jenis not in {"SP1", "SP2", "SP3"}:
+            raise ValueError("Jenis surat harus SP1, SP2, atau SP3.")
+        dt.date.fromisoformat(str(tanggal))
+        if not nomor or len(nomor) > 80 or not alasan or len(alasan) > 1000 or len(keterangan) > 2000:
+            raise ValueError("Nomor surat, alasan, atau panjang keterangan tidak valid.")
+        employee = self._get(uid)
+        if employee.get("status") not in ("active", "leave"):
+            raise ValueError("SP hanya dapat diterbitkan untuk karyawan aktif atau sedang cuti.")
+        actor = _hr_decision_audit()
+        rid = "sp" + secrets.token_hex(14)
+        now = dt.datetime.now(WIB).isoformat(timespec="seconds")
+        data = {"uid": uid, "employeeName": str(employee.get("name") or "")[:128],
+                "employeeId": str(employee.get("employeeId") or "")[:40], "jenis": jenis,
+                "nomorSurat": nomor, "tanggalTerbit": str(tanggal), "alasan": alasan,
+                "keterangan": keterangan, "status": "issued", "issuedBy": actor["reviewedBy"][:40],
+                "issuedByName": actor["reviewedBy"][:128], "createdAt": now,
+                "retractedAt": "", "retractedBy": "", "retractionReason": "", "revisionOf": ""}
+        self._req("POST", self.SP, json={"rowId": rid, "data": data, "permissions": []})
+        self._audit_hr_action("warning_letter_issued", uid, "", jenis,
+                              {"warningLetterId": rid, "nomorSurat": nomor, "tanggalTerbit": tanggal})
+        # Buat notifikasi personal; SP tetap menjadi dokumen otoritatif tersendiri.
+        try:
+            self.send_notification(f"Surat {jenis} diterbitkan", f"HR menerbitkan {jenis} nomor {nomor}. Silakan buka menu Surat Peringatan untuk membaca rinciannya.", uid, "surat_peringatan")
+            notification_sent = True
+        except Exception as exc:
+            notification_sent = False
+            self._audit_hr_action("warning_letter_notification_failed", uid, "", rid,
+                                  {"warningLetterId": rid, "error": str(exc)[:400]})
+        return {"id": rid, "notification_sent": notification_sent}
+
+    def retract_warning_letter(self, row_id, reason):
+        reason = str(reason or "").strip()
+        if not reason or len(reason) > 512:
+            raise ValueError("Alasan pencabutan wajib diisi (maksimal 512 karakter).")
+        row = self._req("GET", f"{self.SP}/{row_id}").json()
+        data = row.get("data", row)
+        if data.get("status") != "issued":
+            raise ValueError("Hanya surat berstatus issued yang dapat dicabut.")
+        actor = _hr_decision_audit()
+        now = dt.datetime.now(WIB).isoformat(timespec="seconds")
+        self._req("PATCH", f"{self.SP}/{row_id}", json={"data": {"status": "retracted", "retractedAt": now,
+                    "retractedBy": actor["reviewedBy"][:40], "retractionReason": reason}})
+        self._audit_hr_action("warning_letter_retracted", data.get("uid", ""), "issued", "retracted",
+                              {"warningLetterId": row_id, "reason": reason})
+        try:
+            self.send_notification("Pembaruan surat peringatan", f"Surat {data.get('nomorSurat', '')} telah dicabut oleh HR. Alasan: {reason}", data.get("uid", ""), "surat_peringatan")
+        except Exception as exc:
+            self._audit_hr_action("warning_letter_notification_failed", data.get("uid", ""), "", row_id,
+                                  {"warningLetterId": row_id, "error": str(exc)[:400]})
 
     # ---- holidays ----
 
@@ -361,11 +696,16 @@ class AppwriteBackend:
         out = []
         for r in rows:
             item = {"id": r["$id"], **{k: v for k, v in r.items() if not str(k).startswith("$")}}
-            try:
-                info = json.loads(item.get("info") or "{}")
-                if isinstance(info, dict): item.update(info)
-            except (ValueError, TypeError):
-                pass
+            raw_info = item.get("info") or {}
+            if isinstance(raw_info, str):
+                try:
+                    info = json.loads(raw_info)
+                except (ValueError, TypeError):
+                    info = {}
+            else:
+                info = raw_info if isinstance(raw_info, dict) else {}
+            if isinstance(info, dict):
+                item.update(info)
             late = item.get("lateLevel")
             if late:
                 item["statusKeterlambatan"] = {"ringan": "light", "berat": "heavy", "berat_menunggu_hr": "menunggu_hr"}.get(late, late)
@@ -376,8 +716,51 @@ class AppwriteBackend:
             out.append(item)
         return out
 
+    def attendance_correction_requests(self, pending_only=True, limit=300):
+        reviews = _Reviews(self, "attendance_correction_reviews")
+        logs = self._rows(G, [json.dumps({"method": "equal", "attribute": "action", "values": ["attendance_correction_requested"]})], limit=limit)
+        out = []
+        reviews.load([r.get("$id") for r in logs])
+        for r in logs:
+            try: meta = json.loads(r.get("meta") or "{}")
+            except (ValueError, TypeError): meta = {}
+            rid = r.get("$id")
+            review = reviews.get(rid) or {"status": "pending"}
+            if pending_only and review.get("status") != "pending":
+                continue
+            out.append({"id": rid, "uid": r.get("targetUid") or "", "name": r.get("actorName") or "",
+                        **meta, **review})
+        return sorted(out, key=lambda x: (x.get("date") or "", x.get("name") or ""), reverse=True)
+
+    def review_attendance_correction(self, request_id, decision, corrected_time="", hr_reason=""):
+        if decision not in ("approved", "rejected"):
+            raise ValueError("Keputusan koreksi tidak valid.")
+        if decision == "approved" and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(corrected_time or "")):
+            raise ValueError("Jam koreksi harus berformat HH:mm.")
+        req = self._req("GET", f"{G}/{request_id}").json()
+        if req.get("action") != "attendance_correction_requested":
+            raise ValueError("Pengajuan koreksi tidak ditemukan.")
+        reviews = _Reviews(self, "attendance_correction_reviews")
+        if reviews.get(request_id, {}).get("status", "pending") != "pending":
+            raise ValueError("Pengajuan sudah diproses.")
+        meta = json.loads(req.get("meta") or "{}")
+        result = {"status": decision, "correctedTime": corrected_time if decision == "approved" else "",
+                  "hrReason": str(hr_reason or "")[:512], **_hr_decision_audit()}
+        reviews.set(request_id, result)
+        self._audit_hr_action("attendance_correction_" + decision, req.get("targetUid"),
+                              meta.get("originalTime", ""), corrected_time if decision == "approved" else "rejected",
+                              {"requestId": request_id, "date": meta.get("date"), "type": meta.get("type"),
+                               "originalTime": meta.get("originalTime"), "correctedTime": corrected_time,
+                               "hrReason": str(hr_reason or "")[:512]})
+        return result
+
     def attendance(self, date_from, date_to):
         hasil, off = {}, self.office()
+        try:
+            correction_logs = self._rows(G, [json.dumps({"method": "equal", "attribute": "action", "values": ["attendance_correction_requested"]})])
+            correction_reviews = _Reviews(self, "attendance_correction_reviews").load([c.get("$id") for c in correction_logs])
+        except Exception:
+            correction_logs, correction_reviews = [], {}
         for r in self._absensi(date_from, date_to):
             key = f"{r.get('uid')}_{r.get('tanggal')}"
             x = hasil.setdefault(
@@ -406,6 +789,20 @@ class AppwriteBackend:
                     e["distanceM"] = jarak_m(*map(float, str(r["lokasi"]).split(",")), off["lat"], off["lng"])
                 except Exception:
                     pass
+            try:
+                for correction in correction_logs:
+                    try: cm = json.loads(correction.get("meta") or "{}")
+                    except (ValueError, TypeError): cm = {}
+                    rv = correction_reviews.get(correction.get("$id"), {})
+                    if (correction.get("targetUid") == r.get("uid") and cm.get("date") == r.get("tanggal")
+                            and cm.get("type") == r.get("jenis") and rv.get("status") == "approved"):
+                        e["originalTs"] = e["ts"]
+                        e["ts"] = f"{r.get('tanggal')}T{rv.get('correctedTime')}:00+07:00"
+                        e["correctionStatus"] = "approved"
+                        e["correctionRequestId"] = correction.get("$id")
+                        break
+            except Exception:
+                pass
             if r.get("jenis") == "masuk":
                 e["status"] = r.get("statusKeterlambatan") or r.get("status") or ""
                 label = r.get("jadwalLabel") or r.get("jadwal") or "normal"
@@ -470,11 +867,12 @@ class AppwriteBackend:
                 out.append((r["id"], {"uid": r.get("uid", ""), "name": r.get("name"), "date": r.get("tanggal", ""),
                     "status": label[st], "reason": f"Status keterlambatan: {st}", "requestedTime": late_time(r.get("waktu")), "_source": "absensi"}))
         # Pengajuan eksplisit dari APK disimpan sebagai audit_log; gabungkan ke antrean HR.
-        reviews = self._dok_get("late_permission_reviews")
+        reviews = _Reviews(self, "late_permission_reviews")
         try:
             logs = self._rows(G, [json.dumps({"method": "equal", "attribute": "action", "values": ["ajukan_terlambat"]})], limit=limit)
         except Exception:
             logs = []
+        reviews.load([r.get("$id") for r in logs])
         for r in logs:
             try: meta = json.loads(r.get("toValue") or r.get("meta") or "{}")
             except Exception: meta = {}
@@ -490,10 +888,12 @@ class AppwriteBackend:
         if status not in ("approved", "rejected", "pending"):
             raise ValueError("Status izin terlambat tidak valid.")
         # ID dari audit_log disimpan di dok, bukan dipatch sebagai row absensi.
-        reviews = self._dok_get("late_permission_reviews")
+        reviews = _Reviews(self, "late_permission_reviews")
         if rid in reviews or not self._row_exists(A, rid):
-            reviews[str(rid)] = {"status": status, **_hr_decision_audit()}
-            self._dok_put("late_permission_reviews", reviews)
+            reviews.set(rid, {"status": status, **_hr_decision_audit()})
+            verified = _Reviews(self, "late_permission_reviews").get(str(rid)) or {}
+            if str(verified.get("status") or "").lower() != status:
+                raise RuntimeError("Keputusan izin terlambat belum tersimpan/terbaca di Appwrite.")
             # Sinkronkan keputusan HR ke catatan absensi bila pengajuan dibuat
             # setelah karyawan sudah check-in.
             try:
@@ -518,7 +918,49 @@ class AppwriteBackend:
                 pass
             return
         mapping = {"approved": "disetujui_hr", "rejected": "ditolak_hr", "pending": "menunggu_hr"}
-        self._req("PATCH", f"{A}/{rid}", json={"data": {"statusKeterlambatan": mapping[status]}})
+        level = mapping[status]
+
+        # Sumber pengajuan ini adalah row absensi. _absensi() menggabungkan
+        # kolom info ke row dan lateLevel di dalam info menjadi sumber status.
+        # Karena itu kedua representasi harus diperbarui dalam satu PATCH.
+        row = self._req("GET", f"{A}/{rid}").json()
+        raw_info = row.get("info") or {}
+        if isinstance(raw_info, str):
+            try:
+                info = json.loads(raw_info)
+            except (ValueError, TypeError):
+                info = {}
+        else:
+            info = raw_info if isinstance(raw_info, dict) else {}
+        info["lateLevel"] = level
+
+        self._req(
+            "PATCH",
+            f"{A}/{rid}",
+            json={"data": {
+                "statusKeterlambatan": level,
+                "info": json.dumps(info, ensure_ascii=False),
+            }},
+        )
+
+        # Pastikan keputusan yang baru ditulis tidak akan tertimpa lagi
+        # ketika daftar persetujuan dimuat ulang dari Appwrite.
+        saved = self._req("GET", f"{A}/{rid}").json()
+        saved_status = str(saved.get("statusKeterlambatan") or "").lower()
+        saved_info = saved.get("info") or {}
+        if isinstance(saved_info, str):
+            try:
+                saved_info = json.loads(saved_info)
+            except (ValueError, TypeError):
+                saved_info = {}
+        if not isinstance(saved_info, dict):
+            saved_info = {}
+        saved_level = str(saved_info.get("lateLevel") or "").lower()
+        if saved_status != level or saved_level != level:
+            raise RuntimeError(
+                "Keputusan izin terlambat belum tersimpan konsisten di Appwrite "
+                "(statusKeterlambatan/ info.lateLevel)."
+            )
 
     def _row_exists(self, path, rid):
         try:
@@ -540,8 +982,9 @@ class AppwriteBackend:
             )
         except Exception:
             return []
-        reviews = self._dok_get("absence_reviews")
+        reviews = _Reviews(self, "absence_reviews")
         out = []
+        reviews.load([r.get("$id") for r in rows[:limit]])
         for r in rows[:limit]:
             meta = {}
             try:
@@ -560,7 +1003,7 @@ class AppwriteBackend:
                         "endDate": meta.get("endDate") or meta.get("startDate") or "",
                         "date": meta.get("startDate") or "",
                         "status": rev.get("status") or "pending",
-                        "reason": meta.get("reason") or "",
+                        "reason": (f"Jam {meta.get('fromTime')}-{meta.get('toTime')} · " if meta.get("fromTime") else "") + (meta.get("reason") or ""),
                         "category": meta.get("category") or "Tidak Masuk",
                         "reviewedAt": rev.get("reviewedAt"),
                     },
@@ -571,9 +1014,13 @@ class AppwriteBackend:
     def update_absence_status(self, rid, status):
         if status not in ("approved", "rejected"):
             raise ValueError("Status pengajuan tidak valid.")
-        reviews = self._dok_get("absence_reviews")
-        reviews[str(rid)] = {"status": status, **_hr_decision_audit()}
-        self._dok_put("absence_reviews", reviews)
+        reviews = _Reviews(self, "absence_reviews")
+        reviews.set(rid, {"status": status, **_hr_decision_audit()})
+        # Pastikan keputusan benar-benar terbaca kembali dari Appwrite sebelum UI
+        # menghapus item dari antrean persetujuan.
+        verified = _Reviews(self, "absence_reviews").get(str(rid)) or {}
+        if str(verified.get("status") or "").lower() != status:
+            raise RuntimeError("Keputusan izin belum tersimpan/terbaca di Appwrite. Daftar tidak diubah.")
         return status
 
     # ---- lembur ----
@@ -669,6 +1116,10 @@ class AppwriteBackend:
             self.delete_photos(paths)
         instant = dt.datetime.now(dt.timezone.utc)
         rejection_id = "r" + hashlib.sha1(str(uid).encode("utf-8")).hexdigest()[:31]
+        try:
+            self._req("DELETE", D + "/i" + hashlib.sha1(str(uid).encode("utf-8")).hexdigest()[:31])
+        except RuntimeError:
+            pass  # pendaftar tidak punya catatan alasan
         self._dok_put(rejection_id, {
             "status": "rejected",
             "rejectedAt": instant.isoformat(timespec="seconds"),

@@ -8,7 +8,7 @@ import tempfile
 import webbrowser
 from urllib.parse import urlparse
 
-from PySide6.QtCore import Qt, QTimer, QDate, QTime
+from PySide6.QtCore import Qt, QTimer, QDate, QTime, QLockFile, QStandardPaths
 from PySide6.QtGui import QIcon, QAction, QColor, QCursor, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 
 import config
 from backend_appwrite import AppwriteBackend as Backend, SetupError
-from logic import WIB, entry_flags, hhmm, late_minutes, whatsapp_invite_url
+from logic import WIB, entry_flags, hhmm, late_minutes, whatsapp_invite_url, calculate_employee_leave_balance
 
 NAVY = "#102A43"
 TEAL = "#168C83"
@@ -821,6 +821,7 @@ class EmployeeDetailDialog(QDialog):
             ("Jadwal interview", "_interviewAt"),
             ("Catatan / lokasi interview", "interviewNote"),
             ("Konfirmasi kehadiran interview", "interviewResponse"),
+            ("Alasan tidak dapat hadir", "interviewReason"),
             ("Status karyawan", "status"),
             ("ID Karyawan", "employeeId"),
             ("Jam kerja", "workRange"),
@@ -866,9 +867,13 @@ class EmployeeDetailDialog(QDialog):
                     val = stamp.astimezone(WIB).strftime("%A, %d-%m-%Y %H:%M WIB")
                 else:
                     val = "—"
+            elif key == "interviewResponse":
+                raw = str(emp.get(key) or "")
+                val = {"pending": "Belum dijawab", "attending": "Akan hadir", "cannot_attend": "Tidak dapat hadir"}.get(raw, raw or "—")
             else:
                 val = str(emp.get(key) or "—")
             v_lbl = QLabel(val)
+            v_lbl.setTextFormat(Qt.PlainText)
             v_lbl.setWordWrap(True)
             grid.addWidget(k_lbl, row_i, 0, Qt.AlignTop)
             grid.addWidget(v_lbl, row_i, 1, Qt.AlignTop)
@@ -1084,13 +1089,68 @@ class ApplicantActivationDialog(QDialog):
         )
 
 
+class EmployeeProfileEditDialog(QDialog):
+    """Editor profil ringkas untuk karyawan aktif dari jendela Daftar Karyawan."""
+    def __init__(self, uid: str, emp: dict, backend: Backend, parent=None) -> None:
+        super().__init__(parent)
+        self.uid, self.emp, self.be = uid, dict(emp), backend
+        self.setWindowTitle("Ubah Profil Karyawan")
+        self.resize(520, 430)
+        self.setStyleSheet(STYLESHEET)
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel(f"Ubah Profil — {emp.get('name') or uid}", objectName="pageTitle"))
+        grid = QGridLayout()
+        self.fields = {}
+        values = [
+            ("Nama", "name"), ("Nomor telepon", "phone"), ("Jabatan", "position"),
+            ("Posisi pekerjaan", "workArea"), ("Divisi", "division"),
+            ("Alamat", "address"), ("Jam masuk", "workStart"), ("Jam pulang", "workEnd"),
+        ]
+        for i, (label, key) in enumerate(values):
+            grid.addWidget(QLabel(label, objectName="fieldLabel"), i, 0)
+            edit = QLineEdit(str(emp.get(key) or (emp.get("divisionName") if key == "division" else "")))
+            self.fields[key] = edit
+            grid.addWidget(edit, i, 1)
+        root.addLayout(grid)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(_make_btn("Batal", self.reject, role="navy"))
+        buttons.addWidget(_make_btn("Simpan Profil", self._save))
+        root.addLayout(buttons)
+
+    def _save(self) -> None:
+        data = {k: w.text().strip() for k, w in self.fields.items()}
+        if not data["name"]:
+            QMessageBox.warning(self, "Profil", "Nama karyawan wajib diisi.")
+            return
+        for key in ("workStart", "workEnd"):
+            if data[key]:
+                try:
+                    dt.datetime.strptime(data[key], "%H:%M")
+                except ValueError:
+                    QMessageBox.warning(self, "Jam kerja", f"{key}: gunakan format HH:MM.")
+                    return
+        try:
+            self.be.save_employee_profile(
+                self.uid,
+                is_coordinator=bool(self.emp.get("isCoordinator")),
+                **data,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Gagal menyimpan profil", str(exc))
+            return
+        QMessageBox.information(self, "Profil", "Profil karyawan berhasil diperbarui.")
+        self.accept()
+
+
 class PermanentEmployeesDialog(QDialog):
-    def __init__(self, employees: dict, backend: Backend, history_provider=None, parent=None) -> None:
+    def __init__(self, employees: dict, backend: Backend, history_provider=None, on_changed=None, parent=None) -> None:
         super().__init__(parent)
         self.employees = employees
         self.be = backend
         self.history_provider = history_provider
-        self.setWindowTitle("Daftar Karyawan Tetap")
+        self.on_changed = on_changed
+        self.setWindowTitle("Daftar Karyawan")
         self.resize(840, 500)
         self.setMinimumSize(680, 380)
         self.setStyleSheet(STYLESHEET)
@@ -1099,7 +1159,7 @@ class PermanentEmployeesDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(6)
 
-        root.addWidget(QLabel("Daftar Karyawan Tetap", objectName="pageTitle"))
+        root.addWidget(QLabel("Daftar Karyawan", objectName="pageTitle"))
         root.addWidget(QLabel("Klik dua kali baris karyawan untuk melihat seluruh data pendaftaran.", objectName="pageDesc"))
 
         panel, p_layout = _make_panel()
@@ -1135,6 +1195,44 @@ class PermanentEmployeesDialog(QDialog):
             p_layout.addWidget(QLabel("Belum ada karyawan tetap yang aktif.", objectName="muted"))
 
         root.addWidget(panel, stretch=1)
+        actions = QHBoxLayout()
+        actions.addWidget(_make_btn("Ubah Profil Karyawan", self._edit_selected))
+        actions.addWidget(_make_btn("Lihat Detail", self._open_selected_current, role="navy"))
+        actions.addStretch()
+        actions.addWidget(_make_btn("Tutup", self.accept, role="navy"))
+        root.addLayout(actions)
+
+    def _selected_uid(self):
+        item = self.tv.item(self.tv.currentRow(), 0) if self.tv.currentRow() >= 0 else None
+        return item.data(Qt.UserRole) if item else None
+
+    def _edit_selected(self) -> None:
+        uid = self._selected_uid()
+        if not uid:
+            QMessageBox.information(self, "Ubah profil", "Pilih karyawan terlebih dahulu.")
+            return
+        emp = self.employees.get(uid) or {}
+        dlg = EmployeeProfileEditDialog(uid, emp, self.be, self)
+        if dlg.exec() == QDialog.Accepted:
+            try:
+                self.employees = self.be.employees()
+                self._reload_rows()
+                if callable(self.on_changed):
+                    self.on_changed()
+            except Exception as exc:
+                QMessageBox.warning(self, "Muat ulang", f"Profil tersimpan, tetapi daftar gagal dimuat ulang: {exc}")
+
+    def _reload_rows(self) -> None:
+        self.tv.setRowCount(0)
+        active = [(uid, e) for uid, e in self.employees.items() if e.get("status") == "active"]
+        for row_i, (uid, e) in enumerate(sorted(active, key=lambda x: str(x[1].get("name", "")).casefold())):
+            _set_row(self.tv, row_i, [e.get("name", ""), e.get("email", ""), e.get("position", ""),
+                _get_job_section(e) or "—", e.get("phone", ""), e.get("status", "")], row_id=uid)
+
+    def _open_selected_current(self) -> None:
+        row = self.tv.currentRow()
+        if row >= 0:
+            self._open_selected(row, 0)
 
     def _open_selected(self, row: int, _col: int) -> None:
         item = self.tv.item(row, 0)
@@ -1512,7 +1610,7 @@ class PortalHRApp(QMainWindow):
         act_emp_tab.triggered.connect(lambda: self._open_tab("Karyawan"))
         m_emp.addAction(act_emp_tab)
 
-        act_perm = QAction("Daftar Karyawan Tetap...", self)
+        act_perm = QAction("Daftar Karyawan...", self)
         act_perm.triggered.connect(self.open_permanent_employees)
         m_emp.addAction(act_perm)
 
@@ -1559,7 +1657,7 @@ class PortalHRApp(QMainWindow):
         h_layout.addWidget(QLabel("Portal HR", objectName="headerTitle"))
         h_layout.addStretch()
 
-        h_layout.addWidget(_make_btn("Daftar Karyawan Tetap", self.open_permanent_employees))
+        h_layout.addWidget(_make_btn("Daftar Karyawan", self.open_permanent_employees))
         h_layout.addWidget(_make_btn("Muat ulang", self.reload_all))
 
         parent_layout.addWidget(header)
@@ -1629,7 +1727,7 @@ class PortalHRApp(QMainWindow):
             if status == "approved":
                 if "cuti" in category:
                     leave_count += 1
-                else:
+                elif "keluar sementara" not in category and "pulang" not in category:
                     unapproved_absent_count += 1
 
         return (
@@ -1639,11 +1737,39 @@ class PortalHRApp(QMainWindow):
             f"Tidak masuk (tanpa izin): {unapproved_absent_count}x"
         )
 
+    def _employee_lifecycle_history_summary(self, uid: str, employee: dict | None = None) -> str:
+        employee = employee or self.employees.get(uid, {})
+        current = str(employee.get("status") or "active")
+        labels = {"active": "Aktif", "leave": "Cuti", "inactive": "Nonaktif", "terminated": "Keluar",
+                  "pending": "Menunggu", "invited": "Diundang", "face_ready": "Siap aktivasi"}
+        lines = [f"Status saat ini: {labels.get(current, current)}"]
+        try:
+            history = self.be.employee_lifecycle_history(uid, 50)
+        except Exception as exc:
+            return "Riwayat siklus karyawan\n" + "\n".join(lines) + f"\nRiwayat audit tidak dapat dimuat: {exc}"
+        if not history:
+            lines.append("Belum ada perubahan status tercatat.")
+        for item in history:
+            at = str(item.get("at") or "")
+            try:
+                parsed = dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+                at = parsed.astimezone(WIB).strftime("%d-%m-%Y %H:%M WIB")
+            except Exception:
+                pass
+            from_label = labels.get(item.get("from"), item.get("from"))
+            to_label = labels.get(item.get("to"), item.get("to"))
+            effective = _fmt_date_id(item.get("effectiveDate")) if item.get("effectiveDate") else "—"
+            lines.append(f"• {from_label} → {to_label} | Berlaku: {effective} | Dicatat: {at or '—'}\n  Alasan: {item.get('reason') or '—'}\n  Dicatat oleh: {item.get('actor') or '—'}")
+            if item.get("employeeConsent"):
+                lines.append(f"  Persetujuan karyawan: {item['employeeConsent']}")
+        return "Riwayat siklus karyawan\n" + "\n".join(lines)
+
     def open_permanent_employees(self) -> None:
         dlg = PermanentEmployeesDialog(
             self.employees,
             self.be,
             history_provider=self._employee_history_summary,
+            on_changed=self.reload_all,
             parent=self,
         )
         self._child_windows.append(dlg)
@@ -1764,6 +1890,8 @@ class PortalHRApp(QMainWindow):
         baris.addWidget(judul)
         baris.addStretch()
         baris.addWidget(_make_btn("Pemberitahuan", self.open_notifications))
+        baris.addWidget(_make_btn("Surat Peringatan", self.open_warning_letters))
+        baris.addWidget(_make_btn("Status Sistem", self.open_system_status, role="navy"))
         baris.addWidget(_make_btn("Kalender Nasional", self.open_indonesia_calendar, role="navy"))
         layout.insertLayout(posisi, baris)
 
@@ -1870,6 +1998,8 @@ class PortalHRApp(QMainWindow):
             uid = str(row.get("uid") or "")
             if uid and start and end and start <= today_date <= end:
                 cat = str(row.get("category") or "Tidak Masuk").strip()
+                if "keluar sementara" in cat.lower() or "pulang" in cat.lower():
+                    continue  # tetap masuk kerja, bukan tidak masuk
                 reason = str(row.get("reason") or "").strip()
                 result[uid] = f"{cat}: {reason}" if reason else cat
         return result
@@ -2014,6 +2144,14 @@ class PortalHRApp(QMainWindow):
         from pemberitahuan_hr import PemberitahuanDialog
         PemberitahuanDialog(self.be, self).exec()
 
+    def open_system_status(self) -> None:
+        from status_sistem import StatusSistemDialog
+        StatusSistemDialog(self.be, self).exec()
+
+    def open_warning_letters(self) -> None:
+        from surat_peringatan_hr import SuratPeringatanDialog
+        SuratPeringatanDialog(self.be, self).exec()
+
     def open_indonesia_calendar(self) -> None:
         dlg = IndonesiaCalendarDialog(self.be, self)
         dlg.exec()
@@ -2125,9 +2263,9 @@ class PortalHRApp(QMainWindow):
             ("email", "Email", 180),
             ("umur", "Umur", 65),
             ("status", "Status", 75),
-            ("role", "Jabatan HR", 125),
-            ("jabatan", "Posisi", 115),
-            ("posisi", "Bagian", 130),
+            ("role", "Jabatan", 125),
+            ("jabatan", "Posisi Pekerjaan", 125),
+            ("posisi", "Bagian", 120),
             ("divisi", "Divisi", 110),
             ("jam", "Jam kerja", 90),
             ("hp", "Perangkat", 75),
@@ -2166,6 +2304,10 @@ class PortalHRApp(QMainWindow):
         self.lbl_emp_history = QLabel("Riwayat: —", objectName="historyBox")
         self.lbl_emp_history.setWordWrap(True)
         r_layout.addWidget(self.lbl_emp_history)
+        self.lbl_emp_lifecycle = QLabel("Riwayat siklus karyawan: —", objectName="historyBox")
+        self.lbl_emp_lifecycle.setWordWrap(True)
+        self.lbl_emp_lifecycle.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        r_layout.addWidget(self.lbl_emp_lifecycle)
 
         r_layout.addWidget(QLabel("Jabatan", objectName="fieldLabel"))
         self.e_pos = QLineEdit()
@@ -2196,7 +2338,7 @@ class PortalHRApp(QMainWindow):
 
         r_layout.addWidget(QLabel("Status", objectName="fieldLabel"))
         self.cb_status = QComboBox()
-        self.cb_status.addItems(["active", "inactive"])
+        self.cb_status.addItems(["active", "leave", "inactive", "terminated"])
         r_layout.addWidget(self.cb_status)
 
         r_layout.addWidget(QLabel("Pengawasan Tim", objectName="fieldLabel"))
@@ -2274,8 +2416,7 @@ class PortalHRApp(QMainWindow):
                     e.get("email", ""),
                     (f"{_age_years(e.get('birthDate'))} th" if _age_years(e.get("birthDate")) != "—" else "—"),
                     e.get("status", ""),
-                    ("Mandor/Koordinator" if e.get("isCoordinator") is True else "Karyawan"),
-                    pos_val or "(kosong)",
+                    pos_val or "(belum diisi)",
                     sec_val or "—",
                     e.get("division") or e.get("divisionName") or "—",
                     f"{e.get('workStart', '')}-{e.get('workEnd', '')}",
@@ -2314,6 +2455,7 @@ class PortalHRApp(QMainWindow):
             f"Posisi: {sec_val or '—'}\nAlamat: {e.get('address', '')}\nLahir: {birth_id} · Umur: {age_id + ' tahun' if age_id != '—' else '—'}"
         )
         self.lbl_emp_history.setText(self._employee_history_summary(uid))
+        self.lbl_emp_lifecycle.setText(self._employee_lifecycle_history_summary(uid, e))
         self.e_pos.setText(str(e.get("position") or ""))
         self.e_job_section.setText(sec_val)
         self.e_division.setText(str(e.get("division") or e.get("divisionName") or ""))
@@ -2387,9 +2529,49 @@ class PortalHRApp(QMainWindow):
                     "Seluruh karyawan aktif dengan posisi, bagian, dan divisi yang sama akan otomatis menjadi anak buah.")
                 if ans != QMessageBox.Yes:
                     return
-            self.be.save_employee_profile(self.sel_uid,
-                                          is_coordinator=self.cb_coordinator.isChecked(),
-                                          position=pos, workArea=job_sec, division=division, status=st, workStart=ws, workEnd=we)
+            previous_status = str(current.get("status") or "active")
+            if st != previous_status and st in ("leave", "inactive", "terminated"):
+                reason, ok = QInputDialog.getText(
+                    self, "Riwayat status karyawan",
+                    "Alasan perubahan status (wajib):"
+                )
+                if not ok:
+                    return
+                effective_date, date_ok = QInputDialog.getText(
+                    self, "Tanggal berlaku status", "Tanggal berlaku (YYYY-MM-DD):",
+                    text=dt.datetime.now(WIB).date().isoformat()
+                )
+                if not date_ok:
+                    return
+                self.be.save_employee_profile(
+                    self.sel_uid, is_coordinator=self.cb_coordinator.isChecked(),
+                    position=pos, workArea=job_sec, division=division,
+                    workStart=ws, workEnd=we
+                )
+                self.be.change_employee_lifecycle(self.sel_uid, st, reason, effective_date=effective_date.strip())
+            elif st != previous_status and previous_status in ("leave", "inactive") and st == "active":
+                reason, ok = QInputDialog.getText(
+                    self, "Aktifkan kembali karyawan",
+                    "Alasan pengaktifan kembali (wajib):"
+                )
+                if not ok:
+                    return
+                effective_date, date_ok = QInputDialog.getText(
+                    self, "Tanggal berlaku status", "Tanggal aktif kembali (YYYY-MM-DD):",
+                    text=dt.datetime.now(WIB).date().isoformat()
+                )
+                if not date_ok:
+                    return
+                self.be.save_employee_profile(
+                    self.sel_uid, is_coordinator=self.cb_coordinator.isChecked(),
+                    position=pos, workArea=job_sec, division=division,
+                    workStart=ws, workEnd=we
+                )
+                self.be.change_employee_lifecycle(self.sel_uid, "active", reason, effective_date=effective_date.strip())
+            else:
+                self.be.save_employee_profile(self.sel_uid,
+                                              is_coordinator=self.cb_coordinator.isChecked(),
+                                              position=pos, workArea=job_sec, division=division, status=st, workStart=ws, workEnd=we)
         except Exception as exc:
             QMessageBox.critical(self, "Gagal menyimpan karyawan", str(exc))
             return
@@ -2508,6 +2690,7 @@ class PortalHRApp(QMainWindow):
         bar.addWidget(self.a_to)
         bar.addWidget(_make_btn("Tampilkan", self.load_attendance))
         bar.addWidget(_make_btn("Ekspor Excel", self.export_excel, role="navy"))
+        bar.addWidget(_make_btn("Koreksi absensi", self.manage_attendance_corrections, role="warning"))
         bar.addStretch()
         bar.addWidget(_make_btn("Foto masuk", lambda: self.photo_of("checkIn"), role="navy"))
         bar.addWidget(_make_btn("Foto pulang", lambda: self.photo_of("checkOut"), role="navy"))
@@ -2529,6 +2712,34 @@ class PortalHRApp(QMainWindow):
         p_layout.addWidget(self.tv_att)
         layout.addWidget(panel, stretch=1)
 
+    def manage_attendance_corrections(self) -> None:
+        try:
+            requests = self.be.attendance_correction_requests(pending_only=True)
+            if not requests:
+                QMessageBox.information(self, "Koreksi absensi", "Tidak ada pengajuan koreksi yang menunggu persetujuan HR.")
+                return
+            labels = [f"{r.get('name')} · {r.get('date')} · {r.get('type')} · asli {r.get('originalTime')} → minta {r.get('requestedTime')}" for r in requests]
+            chosen, ok = QInputDialog.getItem(self, "Koreksi absensi", "Pilih pengajuan:", labels, 0, False)
+            if not ok:
+                return
+            item = requests[labels.index(chosen)]
+            decision, ok = QInputDialog.getItem(self, "Keputusan koreksi", "Tindakan HR:", ["Setujui", "Tolak"], 0, False)
+            if not ok:
+                return
+            corrected = ""
+            if decision == "Setujui":
+                corrected, ok = QInputDialog.getText(self, "Waktu efektif", "Jam koreksi (HH:mm):", text=str(item.get("requestedTime") or ""))
+                if not ok:
+                    return
+            reason, ok = QInputDialog.getText(self, "Catatan HR", "Catatan/alasan keputusan (opsional):")
+            if not ok:
+                return
+            self.be.review_attendance_correction(item["id"], "approved" if decision == "Setujui" else "rejected", corrected, reason)
+            QMessageBox.information(self, "Koreksi absensi", "Keputusan tersimpan. Waktu asli tetap dipertahankan dalam audit.")
+            self.load_attendance()
+        except Exception as exc:
+            QMessageBox.warning(self, "Koreksi absensi", f"Gagal memproses koreksi: {exc}")
+
     def load_attendance(self) -> None:
         self.tv_att.setRowCount(0)
         self.records = {}
@@ -2541,6 +2752,10 @@ class PortalHRApp(QMainWindow):
             late = late_minutes(ci["ts"], ci.get("scheduleStart") or "08:00") if ci else 0
             fl = entry_flags(ci, self.office) + [f"pulang: {x}" for x in entry_flags(co, self.office)]
             fl += [x for x in ((ci or {}).get("status"), (ci or {}).get("catatan"), (co or {}).get("catatan")) if x and x != "normal"]
+            if ci and ci.get("originalTs"):
+                fl.append(f"masuk dikoreksi dari {hhmm(ci['originalTs'])}")
+            if co and co.get("originalTs"):
+                fl.append(f"pulang dikoreksi dari {hhmm(co['originalTs'])}")
             self.records[rid] = r
             _set_row(
                 self.tv_att,
@@ -2630,6 +2845,7 @@ class PortalHRApp(QMainWindow):
             ("nama", "Nama karyawan", 160),
             ("alasan", "Alasan", 340),
             ("status", "Status", 95),
+            ("saldo", "Saldo cuti", 105),
             ("lampiran", "Foto pendukung", 200),
         ]
         self.tv_abs = _make_table(cols, sortable=True)
@@ -2641,15 +2857,25 @@ class PortalHRApp(QMainWindow):
         self.absence_rows = {}
         for rid, r in self.be.absence_requests(300):
             self.absence_rows[rid] = r
+        all_requests = list(self.absence_rows.items())
+        current_year = dt.datetime.now(WIB).year
+        holiday_dates = {str(h.get("date")) for h in self.be.holidays(current_year) if h.get("date")}
+        for rid, r in all_requests:
             emp_name = r.get("name") or self.employees.get(r.get("uid"), {}).get("name", r.get("uid", ""))
             d_start = _fmt_date_id(r.get("startDate") or r.get("date") or "")
             d_end = _fmt_date_id(r.get("endDate") or r.get("date") or "")
             date_range = d_start if d_start == d_end else f"{d_start} – {d_end}"
             reason = f"[{r.get('category', 'Tidak Masuk')}] {r.get('reason', '')}"
+            balance = calculate_employee_leave_balance(
+                str(r.get("uid") or ""), all_requests, year=current_year, holidays=holiday_dates
+            )
+            saldo_text = f"{balance['remaining']} hari (−{balance['usedApproved']} disetujui)"
+            if balance["usedPending"]:
+                saldo_text += f" · {balance['usedPending']} menunggu"
             _set_row(
                 self.tv_abs,
                 self.tv_abs.rowCount(),
-                [date_range, emp_name, reason, r.get("status", "pending"), r.get("certificate") or "—"],
+                [date_range, emp_name, reason, r.get("status", "pending"), saldo_text, r.get("certificate") or "—"],
                 row_id=rid,
             )
         self.say(f"{len(self.absence_rows)} pengajuan tidak masuk dimuat.")
@@ -2943,6 +3169,24 @@ def main() -> None:
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("com.portalbr.hr")
     app = QApplication(sys.argv)
+    app.setOrganizationName("Belgindo")
+    app.setApplicationName("Portal HR")
+
+    # Single-instance guard: shared by source/Python and packaged EXE on this PC.
+    # Keep the QLockFile object alive for the entire QApplication event loop.
+    lock_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+    os.makedirs(lock_dir, exist_ok=True)
+    instance_lock = QLockFile(os.path.join(lock_dir, "portal-hr-single-instance.lock"))
+    instance_lock.setStaleLockTime(0)  # Qt checks whether the recorded process is still alive.
+    if not instance_lock.tryLock(100):
+        QMessageBox.information(
+            None,
+            "Portal HR sudah berjalan",
+            "Aplikasi Belgindo HR Portal sudah berjalan.\n\n"
+            "Gunakan jendela yang sudah terbuka; aplikasi tidak akan dijalankan dua kali.",
+        )
+        return
+
     from ikon import ikon
     app.setApplicationName("Portal HR")
     app.setWindowIcon(ikon())  # berlaku untuk semua jendela
